@@ -74,6 +74,8 @@ export interface Evaluation {
 
 export type PendingEvaluation = Omit<Evaluation, 'id'> & { id: number | null }
 
+export type CompletionEvidenceMode = 'legacy' | 'evidence' | 'mixed'
+
 export interface CoachCourseCompletion {
   reservation_id: number
   order_number: string
@@ -85,6 +87,8 @@ export interface CoachCourseCompletion {
     teaching_content?: string; completion_missing?: string[]
   }[]
   completed: boolean
+  /** 沒設定切換日時不回傳，畫面維持原樣；已完課為 null。 */
+  completion_evidence_mode?: CompletionEvidenceMode | null
   blocked_reason: string
   evaluations: PendingEvaluation[]
 }
@@ -99,7 +103,7 @@ export const confirmCoachCourseCompletion = async (reservationId: number) => (
   await adminApi.patch(coachCourseCompletionPath, { reservation_id: reservationId }) as unknown as { msg: string }
 )
 
-interface LessonContent { teaching_content: string; can_edit: boolean }
+interface LessonContent { teaching_content: string; can_edit: boolean; evidence_required: boolean; completion_enabled?: true }
 const lessonContentPath = (booking: number, coachView: boolean) => `${coachView ? '/coach' : ''}/evaluations/lesson-content/${booking}/`
 
 export async function fetchLessonContent(booking: number, coachView: boolean) {
@@ -110,16 +114,27 @@ export async function saveLessonContent(booking: number, coachView: boolean, tea
   return (await adminApi.patch(lessonContentPath(booking, coachView), { teaching_content: teachingContent }) as unknown as DetailResponse<LessonContent>).data
 }
 
+export interface SupplementAward {
+  key: string; kind: 'specified' | 'assistance'; amount: number
+}
+
 interface PayrollCourseSupplements {
-  bookings: { id: number; date: string; start_time: string; name: string }[]
-  records: { id: number; booking_id: number; amount: number; note: string; verified_by_id: number; verified_at: string }[]
+  bookings: {
+    id: number; date: string; start_time: string; name: string; order_number: string; fees_only: boolean
+    hourly_amount: number | null; award_options: SupplementAward[]
+  }[]
+  records: {
+    id: number; booking_id: number; amount: number; note: string; verified_by_id: number; verified_at: string
+    source_order_id: number | null; included_awards: SupplementAward[]; verified_by: string
+    lesson: { date: string; start_time: string; name: string; order_number: string } | null
+  }[]
 }
 
 export async function fetchCourseSupplements(statement: number) {
   return (await adminApi.get(`/payroll-statements/${statement}/course-supplements/`) as unknown as DetailResponse<PayrollCourseSupplements>).data
 }
 
-export async function verifyCourseSupplement(statement: number, data: { booking_id: number; amount: number; note: string; verified: boolean }) {
+export async function verifyCourseSupplement(statement: number, data: { booking_id: number; amount: number; note: string; verified: boolean; award_keys: string[]; fees_only: boolean }) {
   return (await adminApi.post(`/payroll-statements/${statement}/course-supplements/`, data) as unknown as DetailResponse<{ id: number }>).data
 }
 

@@ -80,6 +80,9 @@ export default function CompletedResortCorrection({ orderId, reservationId, reso
         {load.isPending ? '載入中…' : '更正實際授課雪場'}
       </button>
       {loadError && <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">{loadError}</p>}
+      {savedResortName && <p role="status" className="mt-2 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-900 dark:bg-emerald-900/20 dark:text-emerald-100">
+        實際授課雪場已更正為 {savedResortName}。如果每日報表已提供給雪場，請自行通知雪場更正。
+      </p>}
     </div>
   }
   return <form className="mt-3 space-y-3 rounded-lg border border-emerald-300 bg-white p-3 text-sm dark:border-emerald-700 dark:bg-gray-800"

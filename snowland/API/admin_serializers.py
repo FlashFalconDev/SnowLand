@@ -17,6 +17,7 @@ import logging
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from Client.models import Client, SiteContent
+from Client.tenant_settings import lesson_completion_first_lesson_date
 from Coach.models import (
     Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest, normalize_ability_levels,
     CoachPayRule, PayrollStatement, PayrollLine, StaffIncentiveRule,
@@ -40,8 +41,9 @@ from booking.assessment import (
 from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION, summary_settings, validate_summary_fields
 from booking.legal_documents import INSURANCE_NOTICE_LOCATION_KEY, WAIVER_LOCATION_KEY, versioned_insurance_notice_metadata, versioned_waiver_metadata
 from booking.marketing_source import display_marketing_source
-from booking.lesson_completion import LESSON_COMPLETION_KEY
 from booking.course_timing import course_timezone, course_timezone_settings
+from booking.lesson_completion import LESSON_COMPLETION_KEY, completion_evidence_mode, required_completion_evidence
+from booking.split_history import legacy_completion_slots
 from booking.operations import (
     UNREJECTED_TRANSFER_REPORT, course_completion_available_at, evaluation_end_block_reason, evaluation_start_block_reason,
 )
@@ -2097,13 +2099,16 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         import_assignments = None
         scope = _hidden_backfill_scope(self.context, obj)
         includes_completion = self.context.get('can_edit_scheduling')
+        is_detail = self.context.get('order_detail')
+        show_completion_mode = includes_completion and is_detail and obj.client.internal_code == 'snowland'
         places = course_timezone_settings(obj.client_id) if includes_completion else None
         paid = includes_completion and self.get_payment_status(obj) == 'paid'
+        cutoff = lesson_completion_first_lesson_date(obj.client) if show_completion_mode else None
+        legacy_slots = legacy_completion_slots((obj.pk,), cutoff).get(obj.pk, ())
         reservations = sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk)
         bookings_by_id = {r.pk: list(r.bookings.live().select_related('course_template')) for r in reservations}
         cohorts = substitution_cohorts(reservations, bookings_by_id) if split else {}
         blockers = {r.pk: substitution_block_reason(r, bookings_by_id[r.pk]) for r in reservations} if split else {}
-        is_detail = self.context.get('order_detail')
         waiting_ids = {
             pk for payload in waiting_substitution_notices(obj).values_list('payload', flat=True)
             for pk in payload['substitution_notice']['reservation_ids']
@@ -2160,6 +2165,10 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             if includes_completion:
                 available_at = course_completion_available_at(r, bookings, paid, course_timezone(r, places))
                 item['completion_available_at'] = available_at.isoformat() if available_at is not None else None
+                if cutoff is not None:
+                    item['completion_evidence_mode'] = None if r.status == 'completed' else completion_evidence_mode(
+                        bookings, required_completion_evidence(bookings, cutoff, legacy_slots),
+                    )
             if candidate_coaches is not None:
                 coaches = candidate_coaches
                 released_cohort = ()

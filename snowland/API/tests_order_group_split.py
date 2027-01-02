@@ -95,6 +95,45 @@ class SplitSetup:
 
 
 class GroupSplitTests(SplitSetup, TestCase):
+    def test_pre_cutover_lessons_keep_completion_after_split_and_merge(self):
+        from API.order_group_merge import merge_reservations, reconciliation_preview
+        from Client.models import ModuleInfo, ModuleSetting
+        from booking.course_timing import TOKYO
+
+        module = ModuleInfo.objects.create(module_sid='booking', module_name='QA Booking')
+        ModuleSetting.objects.create(client=self.tenant, module=module, settings={
+            'lesson_completion_first_lesson_date': self.second.date.isoformat(),
+        })
+        for n in range(2):
+            profile = LearnerProfile.objects.create(client=self.tenant, owner=self.actor, name=f'QA Student {n}')
+            MemberDetail.objects.create(reservation=self.reservation, user=self.actor, learner=profile,
+                insurance_completed_at=timezone.now(), waiver_completed_at=timezone.now())
+        Payment.objects.filter(pk=self.payment.pk).update(status='paid')
+        moved_ids = [self.second.pk, self.third.pk]
+        preview = self.preview(self.preview_body(ids=moved_ids, coach_id=self.alpha.pk))
+        result = self.confirm(preview['preview_token'])
+        self.assertEqual(result.status_code, 200, result.data)
+        new_id = result.data['data']['new_reservation_id']
+        url = f'/api/admin/snowland/orders/{self.group.pk}/'
+
+        def completion_modes():
+            rows = self.api.get(url).data['data']['reservations']
+            return {row['id']: row['completion_evidence_mode'] for row in rows}
+
+        self.assertEqual(completion_modes(), {self.reservation.pk: 'legacy', new_id: 'legacy'})
+        kwargs = dict(tenant=self.tenant, user=self.actor, group_id=self.group.pk,
+                      source_id=self.reservation.pk, target_id=new_id)
+        plan = reconciliation_preview(**kwargs)
+        pairs = [{key: row[key] for key in ('source_member_id', 'target_member_id')} for row in plan['pairs']]
+        merge_reservations(**kwargs, reconciliation={'token': plan['token'], 'pairs': pairs})
+        self.assertEqual(completion_modes(), {new_id: 'legacy'})
+
+        end = datetime.combine(self.third.date, time(14), tzinfo=TOKYO)
+        with patch('django.utils.timezone.now', return_value=end):
+            completed = self.api.post(url + 'complete-course/', {'reservation_id': new_id}, format='json')
+        self.assertEqual(completed.status_code, 200, completed.data)
+        self.assertEqual(Reservation.objects.get(pk=new_id).status, 'completed')
+
     def test_ordinary_amendment_still_requires_financial_source_review(self):
         from uuid import uuid4
         from booking.models import OrderAmendment
@@ -742,6 +781,50 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
             transaction.set_rollback(True)
         return result
 
+    def test_correct_completed_split_resort_preserves_designation_and_sent_payroll(self):
+        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
+
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        self.group.reservations.live().update(status='completed')
+        target = type(self.resort).objects.create(client=self.tenant, name='QA corrected resort')
+        self.campus.resorts.add(target)
+        period_end = self.third.date + timedelta(days=1)
+        statement = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                                                period_start=self.booking.date, period_end=period_end)
+        self.assertEqual(statement.specified_fees, 500)
+        PayrollStatement.objects.filter(pk=statement.pk).update(settlement_snapshot={
+            'base_amount': statement.total_amount, 'base_net_amount': statement.total_amount,
+            'net_amount': statement.total_amount, 'rate': '1',
+        })
+        statement = publish_statement(statement, period_end + timedelta(days=1))
+        self.assertEqual(statement.status, 'review')
+        payroll_lines = list(statement.lines.order_by('pk').values())
+        lessons = list(Booking.objects.filter(reservation__group=self.group).order_by('pk').values())
+        payments = list(self.group.payments.order_by('pk').values())
+        notices = list(NotificationDelivery.objects.filter(group=self.group).order_by('pk').values())
+        balances = list(self.group.reservations.order_by('pk').values_list('coach_fee', 'total_fee', 'payment_amount'))
+
+        response = self.api.post(self.url + 'correct-course-resort/', {
+            'reservation_id': moved.pk, 'resort_id': target.pk, 'reason': 'QA 實際上課地點',
+        }, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.reservation.refresh_from_db()
+        moved.refresh_from_db()
+        self.assertEqual((self.reservation.resort_id, moved.resort_id, moved.billing_resort_key),
+                         (self.resort.pk, target.pk, self.resort.pk))
+        self.assertEqual(moved.status, 'completed')
+        self.assertEqual(list(Booking.objects.filter(reservation__group=self.group).order_by('pk').values()), lessons)
+        self.assertEqual(list(self.group.reservations.order_by('pk').values_list('coach_fee', 'total_fee', 'payment_amount')),
+                         balances)
+        self.assertEqual(list(self.group.payments.order_by('pk').values()), payments)
+        self.assertEqual(list(NotificationDelivery.objects.filter(group=self.group).order_by('pk').values()), notices)
+        statement.refresh_from_db()
+        self.assertEqual((statement.status, statement.specified_fees), ('review', 500))
+        self.assertEqual(list(statement.lines.order_by('pk').values()), payroll_lines)
+
     def test_adding_a_lesson_increases_the_price_without_duplicating_payroll(self):
         for specified, assistance in ((True, False), (False, True)):
             with self.subTest(specified=specified), transaction.atomic():
@@ -996,6 +1079,37 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                     self.assertEqual(sum(self.group.reservations.live().values_list('coach_fee', flat=True)),
                                      sum(first_fees) + second_fee + added_fee)
                     transaction.set_rollback(True)
+
+    def test_marked_addon_keeps_original_zero_designation_before_and_after_splitting(self):
+        self.set_imported_designation((0, 0, 0), addon=1200)
+        self.amend(self.reservation, **self.original_addon_coverage())
+        options = self.api.get(self.url + 'amendment-options/').data['data']['items']
+        self.assertTrue(options[0]['can_charge_original_zero_coach_fee'])
+        draft = {'changes': [{'reservation_id': self.reservation.pk, 'courses': [
+            {'booking_id': row.pk, 'template_id': self.template.pk, 'date': str(row.date),
+             'start_time': '09:00', 'end_time': '13:00'}
+            for row in (self.booking, self.second, self.third)
+        ]}]}
+        ordinary = self.api.post(self.url + 'amendment-quote/', draft, format='json')
+        self.assertEqual(ordinary.status_code, 200, ordinary.data)
+        quote = ordinary.data['data']
+        self.assertEqual((quote['items'][0]['coach_fee'], quote['items'][0]['equipment_fee'],
+                          quote['difference_amount']), (0, 0, 0))
+        draft['changes'][0]['charge_original_zero_coach_fee'] = True
+        requested = self.api.post(self.url + 'amendment-quote/', draft, format='json')
+        self.assertEqual(requested.status_code, 200, requested.data)
+        quote = requested.data['data']
+        self.assertGreater(quote['items'][0]['coach_fee'], 0)
+        self.assertEqual(quote['items'][0]['equipment_fee'], 0)
+
+        self.split(self.second, equipment=self.booking)
+        options = self.api.get(self.url + 'amendment-options/').data['data']['items']
+        self.assertTrue(all(not item['can_charge_original_zero_coach_fee'] for item in options))
+        self.assert_purchase_change_blocked(self.reservation, charge_original_zero_coach_fee=True)
+        self.amend(self.reservation)
+        self.assertEqual(sum(self.group.reservations.live().values_list('coach_fee', flat=True)), 0)
+        self.assertEqual(sum(self.group.reservations.live().values_list('equipment_rental_fee', flat=True)), 0)
+        self.assertEqual(sum(self.group.reservations.live().values_list('payment_amount', flat=True)), 31200)
 
     def test_marking_addon_and_refunding_designation_do_not_pay_a_refunded_award(self):
         self.assert_coverage_and_designation((1000, 1000, 1000), {
@@ -2214,6 +2328,43 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                 self.assertEqual(response.status_code, 400, response.data)
                 self.assertIn(reason, response.data['reason_codes'])
                 self.assertEqual(self.state(), before)
+                transaction.set_rollback(True)
+
+    def test_split_and_substitution_use_inclusive_coach_employment_dates(self):
+        lesson_day = self.second.date
+        for field, outside in (('employment_start', lesson_day + timedelta(days=1)),
+                               ('employment_end', lesson_day - timedelta(days=1))):
+            with self.subTest(field=field), transaction.atomic():
+                self.set_fees()
+                Coach.objects.filter(pk=self.beta.pk).update(**{field: lesson_day})
+                body = self.preview_body([self.second.pk], self.beta.pk)
+                allowed = self.preview(body)
+                self.assertTrue(allowed['can_confirm'], allowed)
+
+                Coach.objects.filter(pk=self.beta.pk).update(**{field: outside})
+                before = self.state()
+                expired_preview = self.confirm(allowed['preview_token'])
+                self.assertEqual(expired_preview.status_code, 409, expired_preview.data)
+                self.assertEqual(expired_preview.data['reason_code'], 'coach_qualification')
+                preview = self.preview(body)
+                self.assertFalse(preview['can_confirm'], preview)
+                self.assertNotIn(self.beta.pk, {coach['id'] for coach in preview['candidate_coaches']})
+                self.assertEqual(self.state(), before)
+
+                moved = self.split(self.second)
+                Coach.objects.filter(pk=self.alpha.pk).update(employment_end=lesson_day - timedelta(days=1))
+                before = self.state()
+                blocked = self.substitute_split_coach(moved, self.alpha, self.beta)
+                self.assertEqual(blocked.status_code, 400, blocked.data)
+                self.assertIn('outside_employment', blocked.data['reason_codes'])
+                self.assertEqual(self.state(), before)
+
+                Coach.objects.filter(pk=self.beta.pk).update(**{field: lesson_day})
+                accepted = self.substitute_split_coach(moved, self.alpha, self.beta)
+                self.assertEqual(accepted.status_code, 200, accepted.data)
+                moved.refresh_from_db()
+                self.assertEqual(moved.preferred_coach_id, self.beta.pk)
+                self.assertEqual(self.state()[2], before[2])
                 transaction.set_rollback(True)
 
     def test_substitution_to_third_coach_preserves_both_audit_versions(self):

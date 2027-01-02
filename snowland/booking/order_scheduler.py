@@ -28,6 +28,7 @@ from .one_time_charges import (
 )
 from .operations import record_order_revision
 from .season_fairness import load_season_fairness
+from .split_history import remember_undivided_group
 from .schedule_publication import TAIPEI, initial_publication_deadline, photo_lessons, with_course_history
 
 
@@ -548,6 +549,8 @@ def _assign_new(reservation, segments, now, new_order):
         Booking.objects.filter(pk__in=booking_ids).update(reservation_id=row.pk, is_scheduled=True)
     if splitting:
         store_allocations(lessons, split_allocations(allocations))
+        if not new_order:
+            remember_undivided_group(lessons)
     return split_ids
 
 

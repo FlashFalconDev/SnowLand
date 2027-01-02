@@ -1,7 +1,13 @@
 import { useState } from 'react'
 import type { AxiosError } from 'axios'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { fetchLessonContent, saveLessonContent } from '../api/operations'
+import { fetchLessonContent, saveLessonContent, type CompletionEvidenceMode } from '../api/operations'
+
+export const completionEvidenceLabels: Record<CompletionEvidenceMode, string> = {
+  legacy: '沿用原完課方式',
+  evidence: '完課需各堂教學內容、至少一張照片及適用評量',
+  mixed: '只有適用新規則的堂次需要教學內容、照片及評量',
+}
 
 export function LessonTeachingContent({ client, booking, coachView, initial, canEdit = true }: {
   client: string; booking: number; coachView: boolean; initial: string; canEdit?: boolean
@@ -41,8 +47,10 @@ export function ScopedLessonTeachingContent({ client, booking, coachView, readOn
   client: string; booking: number; coachView: boolean; readOnly?: boolean
 }) {
   const content = useQuery({ queryKey: ['lesson-content', client, coachView, booking], queryFn: () => fetchLessonContent(booking, coachView) })
+  if (!coachView && !content.data?.completion_enabled) return null
   if (content.isError) return <p role="alert" className="text-sm text-red-700 dark:text-red-300">無法載入本堂教學內容。</p>
   if (!content.data) return <p role="status" className="text-sm">載入本堂教學內容…</p>
+  if (!content.data.evidence_required && !content.data.teaching_content) return null
   return <LessonTeachingContent key={booking} client={client} booking={booking} coachView={coachView}
     initial={content.data.teaching_content} canEdit={!readOnly && content.data.can_edit} />
 }

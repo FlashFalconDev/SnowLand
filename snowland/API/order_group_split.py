@@ -149,14 +149,14 @@ def _has_unverified_amendments(group, source):
         if (amendment.is_deleted or amendment.revision.is_deleted
                 or amendment.status not in ('included_in_order', 'no_difference', 'settled')):
             return True
-        if neutral_coverage_amendment(amendment):
-            continue
         if amendment.before_snapshot.get('lesson_coach_fee_adjustment') is True:
             if not _verified_lesson_fee_amendment(amendment, source):
                 return True
             continue
         if amendment.difference_amount < 0:
             return True
+        if neutral_coverage_amendment(amendment):
+            continue
         added = set(reviewed.filter(revision=amendment.revision).values_list('booking_id', flat=True))
         if not added or amendment.is_resort_negotiated or amendment.before_snapshot.get('original_coach_fee_backfills'):
             return True

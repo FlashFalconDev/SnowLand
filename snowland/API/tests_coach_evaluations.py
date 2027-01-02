@@ -178,6 +178,10 @@ class CoachCourseCompletionTests(TestCase):
 
     def test_ended_lesson_photo_status_only_counts_its_own_private_upload(self):
         reservation, lesson, member = self.course()
+        module = ModuleInfo.objects.create(module_sid='booking', module_name='QA Booking')
+        ModuleSetting.objects.create(client=self.school, module=module, settings={
+            'lesson_completion_first_lesson_date': lesson.date.isoformat(),
+        })
         sibling = Booking.objects.create(reservation=reservation, date=lesson.date, start_time=time(13),
             end_time=time(15), is_scheduled=True)
         future = Booking.objects.create(reservation=reservation, date=timezone.localdate() + timedelta(days=1),
@@ -391,6 +395,7 @@ class CoachCourseCompletionTests(TestCase):
         campus = Campus.objects.create(client=self.school, name='QA BC Campus', code='qa-bc')
         module = ModuleInfo.objects.create(module_sid='booking', module_name='QA Booking')
         ModuleSetting.objects.create(client=self.school, module=module, settings={
+            'lesson_completion_first_lesson_date': '2000-01-01',
             'course_timezones': {
                 'resorts': {str(canada.pk): 'America/Edmonton'},
                 'campuses': {str(campus.pk): 'America/Vancouver'},
@@ -426,6 +431,7 @@ class CoachCourseCompletionTests(TestCase):
                 with patch('booking.operations.timezone.now', return_value=ends_at - timedelta(minutes=1)):
                     course = self.rows(booking=booking.pk)[0]
                     self.assertIn('尚未結束', course['blocked_reason'])
+                    self.assertNotIn('completion_missing', course['sessions'][0])
                     self.assertEqual(self.confirm(reservation, admin=True).status_code, 400)
                     self.assertEqual(self.confirm(reservation).status_code, 400)
                     detail = self.admin.get(f'/api/admin/snowland/orders/{reservation.group_id}/')
@@ -433,9 +439,10 @@ class CoachCourseCompletionTests(TestCase):
                     value = detail.data['data']['reservations'][0]['completion_available_at']
                     self.assertEqual(datetime.fromisoformat(value.replace('Z', '+00:00')), ends_at)
                 with patch('booking.operations.timezone.now', return_value=ends_at + timedelta(minutes=1)):
-                    seed_completion_evidence(reservation)
                     course = self.rows(booking=booking.pk)[0]
                     self.assertEqual(course['blocked_reason'], '')
+                    self.assertIn('本堂私有照片', course['sessions'][0]['completion_missing'])
+                    seed_completion_evidence(reservation)
                     response = self.confirm(reservation, admin=resort == japan)
                     self.assertEqual(response.status_code, 200, response.data)
                     member_api = APIClient()
@@ -731,6 +738,10 @@ class CoachCourseCompletionTests(TestCase):
 
     def test_draft_keeps_payroll_loyalty_insurance_and_reminder_eligibility_tied_to_course_completion(self):
         reservation, booking, member = self.course()
+        module = ModuleInfo.objects.create(module_sid='booking', module_name='QA Booking')
+        ModuleSetting.objects.create(client=self.school, module=module, settings={
+            'lesson_completion_first_lesson_date': booking.date.isoformat(),
+        })
         group = reservation.group
         campus = Campus.objects.create(client=self.school, name='QA Campus', code='qa')
         group.campus = campus
