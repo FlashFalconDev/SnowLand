@@ -23,6 +23,8 @@ for(const language of ['en','ja']){
  assert.ok(!actualFailure.includes('符合條件的教練都被排除'))
  assert.ok(!actualFailure.includes('於「QA雪場」的「QA單板」'))
  assert.ok(actualFailure.includes('QA雪場')&&actualFailure.includes('QA單板'),'Keep original resort/course names')
+ const noSingleCoach=render(Failed({...props,conflictDetails:{reason:'目前沒有同一位教練可上完這組所有日期；教練可能已請假，或未開放此校區。可嘗試進階排課，分日安排不同教練。'}}))
+ assert.ok(noSingleCoach.includes(language==='en'?'No single instructor is available for every date in this group.':'このグループの全日程を担当できるインストラクターがいません。'))
  const transitions=[],ctx={React,t:locale.useSiteLocale().t,ConfirmModal:Confirm,superConfirmOpen:true,setSuperConfirmOpen:value=>transitions.push(value),setSchedulingFailed:fn=>transitions.push(fn({isOpen:false}).isOpen)}
  vm.runInNewContext(ts.transpileModule('function dialog(){return ('+advanced.getText(booking)+')}',{fileName:'dialog.tsx',compilerOptions:{jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2020}}).outputText,ctx)
  const confirmProps=ctx.dialog().props,confirmHtml=render(React.createElement(Confirm,confirmProps))

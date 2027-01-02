@@ -523,8 +523,8 @@ function PayrollPanel() {
       {progress && <p role="status" className="text-sm">已完成 {progress.complete}／{progress.total}</p>}
       {runError && <p role="alert" className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-950 dark:text-red-300">{runError}</p>}
     </div>}
-    {unfinished.length > 0 && <section className={cardClass} aria-label="僅有未標記完課" aria-live="polite">
-      <h2 className="mb-2 font-semibold">僅有未標記完課</h2>
+    {unfinished.length > 0 && <section className={cardClass} aria-labelledby="payroll-unfinished-title" aria-live="polite">
+      <h2 id="payroll-unfinished-title" className="mb-2 font-semibold">僅有未標記完課，所以沒算進來</h2>
       <ul className="space-y-1 text-sm">
         {unfinished.map(coach => <li key={coach.id}>{coach.name} · 未標記完課 {coach.count} 堂</li>)}
       </ul>

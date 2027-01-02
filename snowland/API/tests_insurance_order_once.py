@@ -1580,6 +1580,26 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
         self.toggle()
         self.assert_shown_everywhere(1, '')
 
+    def test_original_record_keeps_extra_day_after_its_lesson_moves(self):
+        self.toggle()
+        source = self.member.reservation
+        destination = self.later.reservation
+        learner = self.learner()
+        self.member.learner = learner
+        self.member.save(update_fields=['learner'])
+        logical = self.place(destination, learner)
+        lesson = source.bookings.get()
+        lesson.reservation = destination
+        lesson.save(update_fields=['reservation'])
+        revision = OrderRevision.objects.create(group=self.group, version=1, reason='QA split')
+        LessonMemberOrigin.objects.create(
+            revision=revision, booking=lesson, logical_member=logical,
+            original_member=self.member, original_reservation=source, evidence_kind='current_place',
+        )
+        Reservation.objects.filter(pk=source.pk).update(is_deleted=True)
+
+        self.assertEqual(self.detail_days(), [{'date': str(self.day(1)), 'note': ''}])
+
     def test_csv_keeps_extra_days_of_orders_without_learner_rows(self):
         order = self.new_order()
         self.course(0, group=order)

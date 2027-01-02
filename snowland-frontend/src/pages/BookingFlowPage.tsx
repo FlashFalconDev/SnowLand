@@ -1824,17 +1824,14 @@ export default function BookingFlowPage() {
       const outsideEmployment = response.data.code === 'outside_employment'
       const message = staffSelectedCart ? STAFF_SELECTED_COURSE_MESSAGE
         : outsideEmployment ? COACH_UNAVAILABLE_MESSAGE : response.data.message || '目前無法預約，請重新選擇'
-      showToast(t(message), 'warning')
+      showToast(formatSessionUnavailableReason(message, t), 'warning')
       if (!outsideEmployment) setSessionReloadKey(key => key + 1)
       return true
     }
     const data = error?.response?.data as SlotFullResponse | undefined
     if (error?.response?.status !== 409 || data?.code !== 'slot_full') return false
-    if (staffSelectedCart) {
-      showToast(t(STAFF_SELECTED_COURSE_MESSAGE), 'warning')
-      return true
-    }
     setSlotFull(data)
+    if (staffSelectedCart) return true
     const slot = data.conflicts[0]
     const group = slot && cart.find(item => item.courses.some(course => matchesUnavailableSlot(course, slot)))
     if (group) handleAddCourseToGroup(group.id, slot)
