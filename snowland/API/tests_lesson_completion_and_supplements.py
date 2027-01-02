@@ -42,21 +42,26 @@ class CompletionMigrationTests(TestCase):
             ('Coach', '0030_payroll_course_supplement'), ('Coach', '0032_payroll_supplement_awards'),
         }.issubset(applied))
         expected = {
-            (Booking._meta.db_table, 'teaching_content'): ('longtext', 'YES', None),
-            (Booking._meta.db_table, 'undivided_group'): ('json', 'YES', None),
-            (PayrollCourseSupplement._meta.db_table, 'source_order_id'): ('bigint unsigned', 'YES', None),
-            (PayrollCourseSupplement._meta.db_table, 'included_awards'): ('json', 'NO', None),
+            (Booking._meta.db_table.lower(), 'teaching_content'): ('longtext', False, True, True),
+            (Booking._meta.db_table.lower(), 'undivided_group'): ('json', False, True, True),
+            (PayrollCourseSupplement._meta.db_table.lower(), 'source_order_id'): ('bigint', True, True, True),
+            (PayrollCourseSupplement._meta.db_table.lower(), 'included_awards'): ('json', False, False, True),
         }
         with connection.cursor() as cursor:
             cursor.execute("""
-                SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
+                SELECT LOWER(TABLE_NAME), LOWER(COLUMN_NAME), LOWER(DATA_TYPE),
+                       LOWER(COLUMN_TYPE) LIKE '%% unsigned%%', IS_NULLABLE = 'YES', COLUMN_DEFAULT IS NULL
                 FROM information_schema.COLUMNS
                 WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) IN (%s, %s)
                     AND COLUMN_NAME IN ('teaching_content', 'undivided_group', 'source_order_id', 'included_awards')
             """, [Booking._meta.db_table.lower(), PayrollCourseSupplement._meta.db_table.lower()])
-            actual = {(table.lower(), column): tuple(definition) for table, column, *definition in cursor.fetchall()}
+            actual = {(table, column): (kind, bool(unsigned), bool(nullable), bool(no_default))
+                      for table, column, kind, unsigned, nullable, no_default in cursor.fetchall()}
             constraints = connection.introspection.get_constraints(cursor, PayrollCourseSupplement._meta.db_table)
-        self.assertEqual(actual, {(table.lower(), col): value for (table, col), value in expected.items()})
+        self.assertEqual(actual.keys(), expected.keys())
+        for field, definition in expected.items():
+            with self.subTest(field=field):
+                self.assertEqual(actual[field], definition)
         self.assertEqual(PayrollCourseSupplement._meta.get_field('included_awards').get_default(), [])
         self.assertTrue(any(item['index'] and item['columns'] == ['source_order_id'] for item in constraints.values()))
         unique_source = constraints['uniq_payroll_supplement_work']
