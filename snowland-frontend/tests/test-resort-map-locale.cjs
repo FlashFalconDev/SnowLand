@@ -303,6 +303,20 @@ try {
   click(100,cardText);
   assert.ok(!chooser(),'Clicking text on the card does not reach overlapping markers behind it');
   assert.equal(selected(),'kamui');
+
+  const returnResorts = ['teine','asari','furano'].map(slug => ({...resort, slug, nameChinese:slug, tags:[]}));
+  act(() => app.render(React.createElement(MapView, {resorts:returnResorts, initialActiveSlug:'asari'})));
+  [100,119,230].forEach((x,index) => {
+    findPin(returnResorts[index].slug).getBoundingClientRect = () => ({left:x-8,top:92,width:16,height:16});
+  });
+  click(230,findPin('furano'));
+  assert.equal(findPin('furano').getAttribute('aria-pressed'),'true');
+  click(100,findPin('teine'));
+  assert.ok(chooser(),'Clicking the overlapping Teine marker opens the chooser');
+  click(230,findPin('furano'));
+  assert.ok(!chooser(),'Picking Furano again closes the chooser');
+  assert.equal(document.querySelector('#map .hidden[aria-live="polite"] .font-display')?.textContent,
+    'furano','Picking the selected Furano marker while the Teine chooser is open shows its card');
 } finally {
   act(() => app.unmount());
   dom.window.close();
