@@ -29,6 +29,17 @@ export function resolveSiteLocale(preference: unknown, languages: readonly unkno
 // Only product-owned UI copy belongs here. Do not translate personal information,
 // course/CMS names or signed/legal documents through a text replacement service.
 const messages: Record<string, { en: string; ja: string }> = {
+  "原價": { en: "Original price", ja: "通常料金" },
+  "保證至少 {count} 張照片": { en: "At least {count} photos guaranteed", ja: "最低{count}枚の写真を保証" },
+  "適合滑雪側拍 + 外景寫真": { en: "Ideal for skiing action shots and outdoor portraits", ja: "滑走シーンと屋外ポートレートにおすすめ" },
+  "適合家庭、情侶或多場景拍攝": { en: "Ideal for families, couples or multiple locations", ja: "家族・カップル・複数の場所での撮影におすすめ" },
+  "適合單一地點拍攝": { en: "Ideal for one location", ja: "1か所での撮影におすすめ" },
+  "3 小時半日樂活": { en: "3-hour half-day experience", ja: "3時間の半日体験" },
+  "2 小時經典旅行": { en: "2-hour classic trip", ja: "2時間のクラシックトリップ" },
+  "1 小時快閃旅行": { en: "1-hour quick trip", ja: "1時間のショートトリップ" },
+  "預約滑雪課程加購攝影，每小時折扣 NT$3,000。": { en: "Add photography when booking a ski lesson and save NT$3,000 per hour.", ja: "スキーレッスンと一緒に撮影を予約すると1時間につきNT$3,000割引。" },
+  "加購專業雪地攝影": { en: "Professional snow photography", ja: "プロによる雪景色撮影" },
+  "星野雪地攝影作品": { en: "Snow photography at Tomamu", ja: "トマムの雪景色での撮影作品" },
   '資料來源': { en: 'Source', ja: '出典' },
   '區域天氣預報': { en: 'Regional weather forecast', ja: '地域の天気予報' },
   '日本氣象廳發布的區域預報，涵蓋整個區域。雪場實際天氣可能不同。': {
@@ -226,6 +237,8 @@ const messages: Record<string, { en: string; ja: string }> = {
   '目前沒有可用的外幣參考匯率，顯示台幣價目。': { en: 'No reference exchange rate is available. Prices are shown in TWD.', ja: '利用可能な参考為替レートがないため、台湾ドルで表示します。' },
   '網站公告': { en: 'Site announcements', ja: 'サイトのお知らせ' },
   '關閉公告': { en: 'Close announcements', ja: 'お知らせを閉じる' },
+  'SnowLand 2026–27 雪季課程預約中，歡迎查看課程資訊': { en: 'SnowLand 2026–27 winter lesson bookings are open. Explore our lesson information.', ja: 'SnowLand 2026–27冬シーズンのレッスン予約受付中。レッスン情報をご覧ください。' },
+  '北海道官方許可中文滑雪學校': { en: 'Officially licensed Chinese-language ski school in Hokkaido', ja: '北海道公認の中国語スキースクール' },
   '教練招募申請': { en: 'Instructor application', ja: 'インストラクター応募' },
   '返回成為教練': { en: 'Back to instructor recruitment', ja: 'インストラクター募集に戻る' },
   '招募表單暫時無法載入。': { en: 'The application form is temporarily unavailable.', ja: '応募フォームを読み込めません。' },

@@ -793,8 +793,9 @@ test('再複查 3｜全校區結果只在另區列未完課教練，不把名單
       h.completeBatch(0)
       await run
     }
-    const result = nodes(h.payroll(), n => n.props['aria-label'] === '僅有未標記完課')[0]
+    const result = nodes(h.payroll(), n => n.props['aria-labelledby'] === 'payroll-unfinished-title')[0]
     assert.ok(result, '名單另區呈現，即使沒有可以計算的薪資')
+    assert.match(propsText(result), /僅有未標記完課，所以沒算進來/)
     const rows = nodes(result, n => n.type === 'li').map(propsText)
     assert.deepEqual(rows, [coachB.name + ' · 未標記完課 2 堂'])
     assert.deepEqual(writes(h).flatMap(call => call.payload.coach_ids), candidates.map(coach => coach.id))
