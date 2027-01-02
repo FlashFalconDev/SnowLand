@@ -117,7 +117,7 @@ html:has(.admin-shell), body:has(.admin-shell), #root:has(.admin-shell) {
 .imported-guide :is(h2,h3,h4) { scroll-margin-top: 6rem; }
 /* Keep clipping horizontal overflow without creating a false scroll container
    above the article's sticky table of contents. Other screens are unchanged. */
-html:has(.imported-guide), body:has(.imported-guide), #root:has(.imported-guide) {
+html:has(.imported-guide, #guide-article-toc), body:has(.imported-guide, #guide-article-toc), #root:has(.imported-guide, #guide-article-toc) {
   overflow-x: clip;
   overflow-y: visible;
 }

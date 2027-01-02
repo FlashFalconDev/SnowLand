@@ -27,7 +27,7 @@ class CoachPhotoStorageUnavailable(RuntimeError):
     """S3 未設定或寫入失敗。"""
 
 
-def validate_coach_photo(upload):
+def validate_coach_photo(upload, *, allow_mpo=False):
     if not upload or not getattr(upload, 'size', 0):
         raise CoachPhotoError('請選擇要上傳的照片')
     limit = settings.COACH_PHOTO_MAX_BYTES
@@ -35,7 +35,8 @@ def validate_coach_photo(upload):
         raise CoachPhotoError(f'照片不可超過 {limit // (1024 * 1024)} MB')
     try:
         image = Image.open(upload)
-        extension = ALLOWED_FORMATS.get(image.format)
+        image_format = 'JPEG' if allow_mpo and image.format == 'MPO' else image.format
+        extension = ALLOWED_FORMATS.get(image_format)
         if not extension:
             raise CoachPhotoError('照片僅支援 JPEG、PNG、WebP')
         image.verify()

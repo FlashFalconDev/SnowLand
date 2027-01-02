@@ -107,6 +107,9 @@ COACH_PHOTO_REGION = os.getenv('SNOWLAND_COACH_PHOTO_REGION', '').strip() or os.
 COACH_PHOTO_PREFIX = os.getenv('SNOWLAND_COACH_PHOTO_PREFIX', '').strip() or 'coach-photos'
 COACH_PHOTO_PUBLIC_BASE_URL = os.getenv('SNOWLAND_COACH_PHOTO_PUBLIC_BASE_URL', '').strip()
 COACH_PHOTO_MAX_BYTES = int(os.getenv('SNOWLAND_COACH_PHOTO_MAX_BYTES') or 5 * 1024 * 1024)
+ARTICLE_IMAGE_BUCKET = os.getenv('SNOWLAND_ARTICLE_IMAGE_BUCKET', '').strip()
+ARTICLE_IMAGE_REGION = os.getenv('SNOWLAND_ARTICLE_IMAGE_REGION', '').strip()
+ARTICLE_IMAGE_PUBLIC_BASE_URL = os.getenv('SNOWLAND_ARTICLE_IMAGE_PUBLIC_BASE_URL', '').strip()
 # ALB health checks address the target by its EC2 private IP. Use IMDSv2 only.
 ec2_private_ip = None
 if os.getenv('DJANGO_SETTINGS_MODULE') not in {'snowland.test_settings', 'snowland.test_settings_mysql'}:

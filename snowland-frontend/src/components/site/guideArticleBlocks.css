@@ -1,0 +1,80 @@
+.guide-blocks {
+  min-width: 0;
+  color: #475569;
+  font-size: 0.875rem;
+  line-height: 1.625;
+  overflow-wrap: anywhere;
+}
+
+.guide-blocks > * + * { margin-top: 1.5rem; }
+.guide-blocks :is(p, li) { letter-spacing: 0.05em; }
+.guide-blocks :is(p, li, h2, h3, h4, h5, h6, td, th) { white-space: pre-wrap; }
+.guide-blocks :is(h2, h3, h4, h5, h6) { color: #1f2937; font-weight: 600; }
+.guide-blocks h2 { font-size: 1.5rem; }
+.guide-blocks h3 { font-size: 1.25rem; }
+.guide-blocks :is(h4, h5, h6) { font-size: 1.1rem; }
+.guide-blocks :is(ul, ol) { padding-inline-start: 1.5rem; }
+.guide-blocks ul { list-style: disc; }
+.guide-blocks ol { list-style: decimal; }
+.guide-blocks li + li { margin-top: 0.35rem; }
+.guide-blocks a[href] {
+  color: #2b5f8f;
+  font-weight: 700;
+  text-decoration: underline solid #f7941d 2px;
+  text-underline-offset: 0.2em;
+}
+.guide-blocks strong { font-weight: 700; }
+.guide-blocks blockquote {
+  padding: 1.5rem;
+  background: #f2f2f2;
+  color: #b24f00;
+  font-size: 0.9375rem;
+  line-height: 1.8;
+}
+.guide-blocks img, .guide-blocks-cover img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 0.125rem;
+}
+:is(.guide-blocks, .guide-blocks-cover) figcaption {
+  margin-top: 0.5rem;
+  color: #596779;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  text-align: center;
+}
+.guide-blocks-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.guide-blocks-table-scroll:focus-visible { outline: 2px solid #2b5f8f; outline-offset: 2px; }
+.guide-blocks table { width: 100%; border-collapse: collapse; }
+.guide-blocks :is(th, td) {
+  min-width: 5rem;
+  padding: 0.75rem;
+  border: 1px solid #e2e8f0;
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: break-word;
+  background: #fff;
+}
+.guide-blocks .guide-blocks-price { white-space: nowrap; }
+.guide-blocks tr > :first-child { min-width: 8.75rem; }
+.guide-blocks tbody td:nth-child(odd) { background: #f2f2f2; }
+.guide-blocks thead th { background: #dce2ef; font-weight: 700; }
+
+@media (min-width: 48rem) {
+  .guide-blocks { font-size: 1rem; }
+}
+
+@media (max-width: 40rem) {
+  .guide-blocks-table-compact { font-size: clamp(0.625rem, 2.9vw, 0.75rem); }
+  .guide-blocks .guide-blocks-table-compact :is(td, th) { padding: 0.625rem 0.3rem; text-align: center; }
+  .guide-blocks .guide-blocks-table-compact tr > :first-child {
+    min-width: 0;
+    text-align: start;
+    word-break: keep-all;
+    overflow-wrap: normal;
+  }
+}
