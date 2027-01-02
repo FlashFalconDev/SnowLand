@@ -49,19 +49,22 @@ function renderPanel(data, status = {}) {
 
 const pending = { name: '示範學員', address: 'student@example.test', can_confirm: true, confirmed: false, version: 'v1' }
 const unconfirmed = renderPanel(pending)
-assert.match(unconfirmed, /<details><summary[^>]*>付款完成信收件姓名 · 1 封待選，不選照寄/)
+const collapsedSummary = /<details><summary[^>]*>付款完成信要寫收件人姓名嗎？不選也會寄<\/summary>/
+assert.match(unconfirmed, collapsedSummary)
 assert.ok(unconfirmed.includes('示範學員') && unconfirmed.includes('student@example.test'))
 assert.ok(unconfirmed.includes('確認收件人姓名'), 'The original selection controls remain in the disclosure')
-assert.match(renderPanel({ ...pending, needs_reconfirm: true }), /<details>.*先前的確認已失效/)
+const needsReconfirmation = renderPanel({ ...pending, needs_reconfirm: true })
+assert.match(needsReconfirmation, collapsedSummary)
+assert.match(needsReconfirmation, /<\/summary>.*先前的確認已失效/)
 
 const confirmed = renderPanel({ ...pending, confirmed: true })
-assert.doesNotMatch(confirmed, /<summary|1 封待選/)
+assert.doesNotMatch(confirmed, /<summary/)
 assert.ok(confirmed.includes('已確認') && confirmed.includes('撤銷確認'))
 const unavailable = renderPanel({ ...pending, address: '', can_confirm: false })
-assert.doesNotMatch(unavailable, /<summary|1 封待選/)
+assert.doesNotMatch(unavailable, /<summary/)
 assert.ok(unavailable.includes('目前沒有可確認的姓名或有效收件地址'))
-assert.doesNotMatch(renderPanel(undefined, { isLoading: true }), /<summary|1 封待選/)
+assert.doesNotMatch(renderPanel(undefined, { isLoading: true }), /<summary/)
 const failed = renderPanel(pending, { isError: true })
-assert.doesNotMatch(failed, /<summary|1 封待選/)
+assert.doesNotMatch(failed, /<summary/)
 assert.ok(failed.includes('無法讀取本單的收件人資料'))
 console.log('payment recipient name panel ok')
