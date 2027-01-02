@@ -1,8 +1,11 @@
 import React, { forwardRef } from 'react';
 import SiteLink from './SiteLink';
 import SiteImage from './SiteImage';
+import { useSiteLocale } from '../../contexts/SiteLocale';
+import { translateCoachLanguages } from '../../utils/siteLocale';
 
 const CoachCard = forwardRef(function CoachCard({ coach, className = '' }, ref) {
+  const { t } = useSiteLocale();
   const specialtyText = coach.certificationText || coach.coachType;
   const specialtyClassName = coach.certificationText
     ? "mt-4 text-xs font-semibold leading-relaxed text-[#c2410c]"
@@ -26,7 +29,7 @@ const CoachCard = forwardRef(function CoachCard({ coach, className = '' }, ref) 
         <h3 className="text-lg font-semibold text-[#1f2937] font-lora">{coach.name}</h3>
         {specialtyText && <p className={specialtyClassName}>{specialtyText}</p>}
         {coach.cardBio && <p className="mt-4 text-sm text-[#6b7280] leading-relaxed">{coach.cardBio}</p>}
-        {coach.languages && <p className="mt-4 text-sm font-semibold text-[#64748b]">{coach.languages}</p>}
+        {coach.languages && <p className="mt-4 text-sm font-semibold text-[#64748b]">{translateCoachLanguages(coach.languages, t)}</p>}
       </div>
     </>
   );

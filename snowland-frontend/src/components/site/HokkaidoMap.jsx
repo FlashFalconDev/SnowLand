@@ -1,5 +1,5 @@
 import {useSiteLocale} from '../../contexts/SiteLocale';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import SiteLink from './SiteLink';
 
 const markerPositions = {
@@ -20,8 +20,10 @@ const markerPositions = {
   "niseko-annupuri": { left: "29.27%", top: "65.35%" },
 };
 
+const markerHitRadius = 22;
+
 function HokkaidoMap({ resorts, initialActiveSlug }) {
-  const {t} = useSiteLocale();
+  const {t, locale} = useSiteLocale();
   const preferredSlug = useMemo(() => (
     resorts.some((resort) => resort.slug === initialActiveSlug)
       ? initialActiveSlug
@@ -32,9 +34,14 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
   const [linePoints, setLinePoints] = useState(null);
   const [mapScale, setMapScale] = useState(1);
   const [mapTranslate, setMapTranslate] = useState({ x: 0, y: 0 });
+  const [chooser, setChooser] = useState(null);
+  const chooserId = useId();
+  const chooserRef = useRef(null);
   const mapRef = useRef(null);
   const cardRef = useRef(null);
   const markerRefs = useRef({});
+  const pointerPosition = useRef(null);
+  const pressStart = useRef(null);
   const pinchStateRef = useRef({
     initialDistance: 0,
     initialScale: 1,
@@ -76,6 +83,58 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
     return `${centerLeft}% ${centerTop}%`;
   }, [resorts]);
 
+  const closeChooser = useCallback((focusSlug = chooser?.triggerSlug) => {
+    markerRefs.current[focusSlug]?.focus({ preventScroll: true });
+    setChooser(null);
+  }, [chooser]);
+
+  useEffect(() => {
+    if (!chooser || !chooserRef.current) return;
+    chooserRef.current.querySelector("li button")?.focus({ preventScroll: true });
+    chooserRef.current.scrollIntoView({ block: "nearest" });
+    const handleEscape = (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      closeChooser();
+    };
+    document.addEventListener("keydown", handleEscape);
+    return () => document.removeEventListener("keydown", handleEscape);
+  }, [chooser, closeChooser]);
+
+  // The names in an open list belong to the language it was opened in.
+  useEffect(() => setChooser(null), [locale]);
+
+  const handleMapClick = (event) => {
+    // Touch click coordinates can be adjusted to an adjacent interactive element.
+    const { clientX, clientY } = pointerPosition.current ?? event;
+    pointerPosition.current = null;
+    const start = pressStart.current;
+    pressStart.current = null;
+    // Releasing a mouse drag also fires a click on the map; only a press in place selects.
+    if (start && Math.hypot(clientX - start.x, clientY - start.y) > 6) return;
+    if (cardRef.current?.contains(event.target)) return;
+    const control = event.target.closest("button, a");
+    if (event.detail === 0 || (control && !control.dataset.resortMarker)) return;
+
+    // Use the displayed pin centers so this follows the existing zoom and pan.
+    const nearby = resorts.filter(({ slug }) => {
+      const pin = markerRefs.current[slug];
+      if (!pin) return false;
+      const { left, top, width, height } = pin.getBoundingClientRect();
+      return Math.hypot(clientX - (left + width / 2), clientY - (top + height / 2)) <= markerHitRadius;
+    });
+    if (nearby.length > 1) {
+      setChooser({ resorts: nearby, triggerSlug: control?.dataset.resortMarker ?? nearby[0].slug });
+    } else {
+      setChooser(null);
+      if (nearby.length === 1) {
+        const { slug } = nearby[0];
+        // With the list open no card is showing, so picking the selected marker shows it again.
+        setActiveSlug((current) => current === slug && !chooser ? null : slug);
+      }
+    }
+  };
+
   useEffect(() => {
     if (preferredSlug) {
       setActiveSlug(preferredSlug);
@@ -87,7 +146,6 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
       setIsCardVisible(false);
       return;
     }
-    setIsCardVisible(false);
     const timer = setTimeout(() => setIsCardVisible(true), 160);
     return () => clearTimeout(timer);
   }, [activeResort]);
@@ -122,7 +180,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
       window.removeEventListener("resize", updateLine);
       window.removeEventListener("scroll", updateLine);
     };
-  }, [activeResort, activeSlug, isCardVisible]);
+  }, [activeResort, activeSlug, isCardVisible, chooser, mapScale, mapTranslate]);
 
   const handleTouchStart = (event) => {
     if (event.touches.length !== 2) {
@@ -133,6 +191,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
     const distance = Math.hypot(touchB.clientX - touchA.clientX, touchB.clientY - touchA.clientY);
     const centerX = (touchA.clientX + touchB.clientX) / 2;
     const centerY = (touchA.clientY + touchB.clientY) / 2;
+    setChooser(null);
     pinchStateRef.current = {
       initialDistance: distance,
       initialScale: mapScale,
@@ -174,6 +233,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
   };
 
   const adjustMapScale = (delta) => {
+    setChooser(null);
     setMapScale((current) => {
       const nextScale = Math.max(1, current + delta);
       return nextScale;
@@ -187,6 +247,21 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
     >
       <div
         className="relative aspect-[16/9] w-full overflow-hidden rounded-sm bg-transparent"
+        onClick={handleMapClick}
+        onPointerDown={({ clientX, clientY, pointerType }) => {
+          pointerPosition.current = null;
+          pressStart.current = pointerType === "touch" ? null : { x: clientX, y: clientY };
+        }}
+        onPointerUp={(event) => {
+          if (event.isPrimary) {
+            const { clientX, clientY } = event;
+            pointerPosition.current = { clientX, clientY };
+          }
+        }}
+        onPointerCancel={() => {
+          pointerPosition.current = null;
+          pressStart.current = null;
+        }}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
@@ -265,11 +340,14 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
               <button
                 key={resort.slug}
                 type="button"
-                onClick={() => setActiveSlug((slug) => (slug === resort.slug ? null : resort.slug))}
+                data-resort-marker={resort.slug}
+                onClick={(event) => {
+                  if (event.detail !== 0) return;
+                  setChooser(null);
+                  setActiveSlug((slug) => (slug === resort.slug ? null : resort.slug));
+                }}
                 ref={(node) => {
-                  if (node) {
-                    markerRefs.current[resort.slug] = node;
-                  }
+                  markerRefs.current[resort.slug] = node;
                 }}
                 className={`absolute z-10 flex h-4 w-4 md:h-5 md:w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center border-0 transition-all duration-200 ${
                   isActive
@@ -317,8 +395,39 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
         )}
 
       </div>
-      {activeResort && (
+      {chooser && (
+        <section
+          id={chooserId}
+          ref={chooserRef}
+          aria-label={t("選擇雪場標記")}
+          className="relative z-20 scroll-mt-28 rounded-sm border border-[#d7dde3] bg-white p-4 shadow-sm"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-x-3">
+            <h3 className="font-semibold text-[#1f2937]">{t("選擇雪場標記")}</h3>
+            <button type="button" className="min-h-11 px-2 text-sm font-semibold text-[#2b5f8f]" onClick={() => closeChooser()}>
+              {t("關閉")}
+            </button>
+          </div>
+          <ul className="grid gap-2 sm:grid-cols-2">
+            {chooser.resorts.map((resort) => (
+              <li key={resort.slug}>
+                <button type="button" className="min-h-11 w-full rounded-sm border border-[#d7dde3] px-3 py-2 text-left font-semibold text-[#2b5f8f] hover:bg-[#eef3f8]"
+                  onClick={() => {
+                    closeChooser(resort.slug);
+                    setActiveSlug(resort.slug);
+                  }}
+                >
+                  {resort.nameChinese}
+                  {resort.nameEnglish && <span className="ml-2 text-xs text-[#64748b]">{resort.nameEnglish}</span>}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {!chooser && activeResort && (
         <div
+          aria-live="polite"
           className={`hidden md:block absolute bottom-6 right-6 z-20 w-72 rounded-sm border border-white/70 bg-white/90 p-4 text-[#1f2937] shadow-[0_16px_30px_rgba(15,23,42,0.18)] backdrop-blur transition-all duration-300 ease-out ${
             isCardVisible ? "opacity-100 translate-y-0" : "opacity-0 translate-y-2"
           }`}
@@ -350,8 +459,9 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
             : activeResort.detailPendingPublication && <p className="mt-4 text-center text-sm text-[#475569]">{t("雪場介紹準備中。")}</p>}
         </div>
       )}
-      {activeResort && (
+      {!chooser && activeResort && (
         <div
+          aria-live="polite"
           className={`md:hidden w-full rounded-sm border-t border-[#e2e8f0] bg-white/90 p-4 text-[#1f2937] shadow-[0_16px_30px_rgba(15,23,42,0.18)] transition-all duration-300 ease-out ${
             isCardVisible ? "opacity-100 translate-y-0" : "opacity-0 translate-y-2"
           }`}
