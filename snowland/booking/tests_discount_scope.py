@@ -170,7 +170,7 @@ class CheckoutDiscountScopeTests(TestCase):
         with patch('django.utils.timezone.now', return_value=self.hny_now):
             self.assertIn('分開下單', self.preview(mixed, code='2627HNY')['discount_code_error'])
             response = self.api.get('/booking/snowland/api/client-info/')
-            self.assertIs(response.data['hny_order_lesson_dates'], False)
+            self.assertNotIn('hny_order_lesson_dates', response.data)
             legacy = self.submit('create-reservation', self.hny_cart('2027-01-21'), code='2627HNY')
             self.assertEqual(legacy.reservations.get().payment_amount, 9700)
             self.configure(hny_2027_order_lesson_dates=True)
