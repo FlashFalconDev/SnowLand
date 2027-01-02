@@ -49,7 +49,7 @@ function renderPanel(data, status = {}) {
 
 const pending = { name: '示範學員', address: 'student@example.test', can_confirm: true, confirmed: false, version: 'v1' }
 const unconfirmed = renderPanel(pending)
-assert.match(unconfirmed, /<details><summary[^>]*>付款完成信收件人姓名（1 封待選，不選也照寄）/)
+assert.match(unconfirmed, /<details><summary[^>]*>付款完成信收件姓名 · 1 封待選，不選照寄/)
 assert.ok(unconfirmed.includes('示範學員') && unconfirmed.includes('student@example.test'))
 assert.ok(unconfirmed.includes('確認收件人姓名'), 'The original selection controls remain in the disclosure')
 assert.match(renderPanel({ ...pending, needs_reconfirm: true }), /<details>.*先前的確認已失效/)
