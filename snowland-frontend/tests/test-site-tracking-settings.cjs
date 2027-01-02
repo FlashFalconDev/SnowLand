@@ -36,7 +36,7 @@ assert.match(page,/isWaiver \|\| isTracking \|\| isCheckoutPolicy \? null/)
 const submitSource=page.slice(page.indexOf('  const handleSubmit = (event: FormEvent) => {'),page.indexOf('\n  return (',page.indexOf('  const handleSubmit = (event: FormEvent) => {')))
 const form={...value,content_type:'setting',location_key:'site.tracking',metadata:{ga4_id:'G-QA12345678'},tags:[]}
 let submitted
-const submitContext=vm.createContext({form,onSubmit:data=>submitted=data,cannotPublishEmptyPricing:false,articleUploads:0,normalizeContentBlocks:()=>[],pricingMetadata:{},isCheckoutPolicy:false,isTracking:true,isWaiver:false,isArticlePage:false,isGuideListing:false,isGuideCms:false,resortPageSlug:'',blocksToPlainText:()=>'',getFirstBlockImage:()=>'',fromDateTimeInput:x=>x,toDateTimeInput:x=>x})
+const submitContext=vm.createContext({form,onSubmit:data=>submitted=data,cannotPublishEmptyPricing:false,articleUploads:0,normalizeContentBlocks:()=>[],pricingMetadata:{},isCheckoutPolicy:false,isTracking:true,isWaiver:false,isFaq:false,isArticlePage:false,isGuideListing:false,isGuideCms:false,resortPageSlug:'',blocksToPlainText:()=>'',getFirstBlockImage:()=>'',fromDateTimeInput:x=>x,toDateTimeInput:x=>x})
 vm.runInContext(ts.transpileModule(submitSource+'\nhandleSubmit({preventDefault(){}})',{compilerOptions:{target:ts.ScriptTarget.ES2020}}).outputText,submitContext)
 assert.equal(submitted.metadata.ga4_id,'G-QA12345678')
 assert.equal(Object.hasOwn(submitted.metadata,'blocks'),false,'Tracking must not receive generic CMS blocks metadata')

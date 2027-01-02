@@ -1505,8 +1505,9 @@ function ContentDrawer({
   } : makeEmptyForm(initialLocation || groupInfo?.locations[0]?.key, initialLocation ? drawerLocationMap[initialLocation] : groupInfo?.locations[0]))
   const formLocation = drawerLocationMap[form.location_key] || groupInfo.locations[0]
   const isFaq = form.location_key === FAQ_LOCATION
-  const faqCategory = FAQ_CATEGORIES.find(({ sections }) => sections.includes(faqSectionTitle(form)))
-    ?? (item ? undefined : FAQ_CATEGORIES[0])
+  const faqCategory = isFaq
+    ? FAQ_CATEGORIES.find(({ sections }) => sections.includes(faqSectionTitle(form))) ?? (item ? undefined : FAQ_CATEGORIES[0])
+    : undefined
   const isPhotographyPage = ['photography.winter', 'photography.summer'].includes(form.location_key)
   const isAboutPage = ['about.snowland', 'about.join-us'].includes(form.location_key)
   const isHomepagePresentation = ['homepage.hero','homepage.intro','homepage.coaches','homepage.contact'].includes(form.location_key)
@@ -1602,7 +1603,7 @@ function ContentDrawer({
     const metadata = form.location_key === 'course.pricing'
       ? { ...form.metadata, pricing: { columns: ['full', 'half'], ...pricingMetadata } }
       : isFaq && !item && faqCategory ? { ...form.metadata, section: faqCategory.sections[0] } : form.metadata
-    const preserveBody = isWaiver || isCheckoutPolicy || isInsuranceNotice || isFaq
+    const preserveBody = isWaiver || isCheckoutPolicy || form.location_key === 'membership.insurance-notice' || isFaq
     const articleFields: Partial<Pick<SiteContentWriteData, 'title' | 'summary' | 'image_url'>> = {}
     if (isArticlePage) {
       const article = isRecord(metadata.article) ? metadata.article : {}

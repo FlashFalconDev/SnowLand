@@ -2,16 +2,27 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
 const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,'package.json')),React=req('react'),ts=req('typescript'),render=req('react-dom/server').renderToStaticMarkup
 const cmsHtml = require('./helpers/public-cms-html-harness.cjs')
 const compile=file=>ts.transpileModule(fs.readFileSync(path.join(root,'src',file),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React,esModuleInterop:true}}).outputText
+const faqCategories = { exports: {} }
+vm.runInNewContext(compile('utils/faqCategories.ts'), faqCategories)
 function find(node,p){if(!node||typeof node!=='object')return null;if(p(node))return node;for(const child of React.Children.toArray(node.props?.children)){const found=find(child,p);if(found)return found}return null}
 function app(file,language,{rows=[],loading=false,error=false,category,policy}={}){
- const states=[],calls=[];let cursor=0
+ const states=[],calls=[];let cursor=0,activeCategory=category
  const hooks={...React,useContext:()=>'/snowland',useEffect:()=>{},useState:initial=>{const index=cursor++;if(!(index in states))states[index]=initial;return[states[index],value=>states[index]=typeof value==='function'?value(states[index]):value]}}
  const locale=require('./helpers/site-locale-harness.cjs')(React,language)
  const context={exports:{},window:{location:{pathname:'/snowland/privacy-policy'}},require:name=>{
   if(name==='react')return hooks
   if(name.includes('guideArticleHtml'))return cmsHtml.guideArticleHtml
+  if(name.includes('faqCategories'))return faqCategories.exports
   if(name.includes('contexts/SiteLocale'))return locale
-  if(name==='react-router-dom')return{useParams:()=>({category}),useNavigate:()=>value=>calls.push(value),useSearchParams:()=>[new URLSearchParams()]}
+  if(name==='react-router-dom')return{
+    useParams:()=>({category:activeCategory}),
+    useNavigate:()=>value=>{
+      calls.push(value)
+      const nextCategory = typeof value === 'string' && value.match(/\/faq\/([^/]+)$/)
+      if(nextCategory) activeCategory=nextCategory[1]
+    },
+    useSearchParams:()=>[new URLSearchParams()],
+  }
   if(name.includes('SiteHeader')||name.includes('SiteFooter'))return()=>null
   if(name.includes('SiteLink'))return{__esModule:true,default:props=>React.createElement('a',{href:props.to},props.children),SiteBasePathContext:React.createContext('/snowland')}
   if(name==='framer-motion')return{motion:new Proxy({},{get:(_,tag)=>({children})=>React.createElement(tag,null,children)})}

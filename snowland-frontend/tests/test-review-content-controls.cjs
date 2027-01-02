@@ -5,6 +5,8 @@ const articleContext=vm.createContext({exports:{}})
 vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/admin/utils/articleContent.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,articleContext)
 const guideContext=vm.createContext({exports:{}})
 vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/utils/guideArticleBlocks.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,guideContext)
+const faqContext=vm.createContext({exports:{}})
+vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/utils/faqCategories.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,faqContext)
 const source=fs.readFileSync(path.join(root,'src/admin/pages/cms/SiteContentPage.tsx'),'utf8')
 const groups=[{id:'homepage',label:'首頁',description:'',locations:[{key:'homepage.reviews',label:'學生評價',hint:'',type:'review'}]},
   {id:'photography',label:'攝影作品',description:'',locations:[{key:'photography.gallery',label:'攝影作品',hint:'',type:'media'}]},
@@ -45,6 +47,7 @@ function harness({rulesError=false}={}){
     if(name==='../../utils/articleContent')return articleContext.exports
     if(name==='../../../utils/guideArticleBlocks')return guideContext.exports
     if(name==='../../../utils/guideArticleHtml')return{}
+    if(name==='../../../utils/faqCategories')return faqContext.exports
     throw new Error('Unexpected dependency '+name)
   }})
   vm.runInContext(ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText+'\nexports.Drawer=ContentDrawer;exports.preview=getContentPreviewText;exports.DraftBlock=DraftBlock;exports.normalize=normalizeCmsStructureGroups;',ctx)
@@ -179,3 +182,33 @@ for(const key of ['policy.membership-terms','policy.privacy-policy','policy.canc
  assert.equal(Object.hasOwn(saved.metadata,'blocks'),false,'Policy must not acquire generic blocks')
 }
 console.log('PASS actual review/gallery workspace, CMS policy text save/preservation, explicit sync notice and retry')
+
+// The FAQ drawer uses the real category data and writes only the existing section key.
+{
+  const app = harness()
+  const faqGroups = [{ id: 'guides', label: '滑雪攻略', description: '', locations: [
+    { key: 'guides.faq', label: '常見問題', hint: '', type: 'faq' },
+  ] }]
+  let payload
+  const props = { groups: faqGroups, group: 'guides', initialLocation: 'guides.faq', item: null,
+    galleryItems: [], resortOptions: [], onClose() {}, onSubmit(data) { payload = data }, isSaving: false }
+  const select = (tree, value) => find(tree, node => node.type === 'select' && node.props.value === value)
+  const submit = (tree) => find(tree, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  const create = app.drawer(props)
+  const defaultCategory = select(create, 'course')
+  assert.deepEqual(React.Children.toArray(defaultCategory.props.children).map(node => node.props.children),
+    ['關於課程', '行前準備', '雪場選擇', '親子相關'])
+  submit(create)
+  assert.equal(payload.metadata.section, '預訂課程時')
+  const original = { ...payload, id: 17, body: '<p>原有正文</p>', tags: ['上課期間'],
+    metadata: { section: '上課期間', answer_html: '<p>原有答案</p>' } }
+  const edit = app.drawer({ ...props, item: original })
+  submit(edit)
+  assert.equal(payload.metadata.section, '上課期間')
+  select(edit, 'course').props.onChange({ target: { value: 'familyski' } })
+  submit(app.drawerAgain({ ...props, item: original }))
+  assert.equal(payload.metadata.section, '親子課程')
+  assert.equal(payload.metadata.answer_html, original.metadata.answer_html)
+  assert.equal(payload.body, original.body)
+  assert.equal(payload.tags[0], '上課期間')
+}
