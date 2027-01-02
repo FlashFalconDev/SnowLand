@@ -24,6 +24,20 @@ class TenantSettingsTests(TestCase):
         self.assertEqual(self.api.get('/booking/snowland/api/client-info/').data['name'],'Renamed school')
         self.assertEqual(self.api.get('/booking/school-b/api/client-info/').data['google_client_id'],'second.apps.googleusercontent.com')
 
+    def test_enabled_hny_adds_only_its_public_flag_for_snowland(self):
+        default_identity = self.api.get('/booking/snowland/api/client-info/').data
+        booking, _ = ModuleInfo.objects.get_or_create(module_sid='booking', defaults={'module_name': 'Booking'})
+        for school in (self.a, self.b):
+            ModuleSetting.objects.update_or_create(client=school, module=booking, defaults={
+                'settings': {'hny_2027_order_lesson_dates': True, 'private_setting': 'internal'},
+            })
+
+        response = self.api.get('/booking/snowland/api/client-info/')
+        self.assertEqual(response.data, {**default_identity, 'hny_order_lesson_dates': True})
+        self.assertEqual(response['Cache-Control'], 'no-store')
+        other_school = self.api.get('/booking/school-b/api/client-info/').data
+        self.assertEqual(set(other_school), set(default_identity))
+
     def test_expiry_only_warns_and_does_not_disable_existing_school(self):
         self.a.service_end_date=timezone.now()-timedelta(days=1);self.a.save()
         self.assertIn('尚未停用',self.a.service_status)

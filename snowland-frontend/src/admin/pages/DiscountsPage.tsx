@@ -155,6 +155,7 @@ export default function DiscountsPage() {
                     <div className="mt-1 text-xs text-gray-500">{discount.name || '未命名活動'}</div>
                     {!!discount.lesson_date_ranges?.length && <div className="mt-2 text-xs">
                       <span className="font-medium">可用的上課日期</span>
+                      {discount.hny_order_lesson_dates && <p className="mt-1">每筆付款訂單至少一堂滑雪課符合</p>}
                       <ul className="mt-1 space-y-0.5">
                         {discount.lesson_date_ranges.map(({ start, end }, index) => (
                           <li key={index}>{start === end ? start : `${start} ～ ${end}`}</li>
@@ -494,7 +495,11 @@ function DiscountDrawer({
 
           <fieldset className="space-y-3">
             <legend className="text-sm font-medium text-gray-800 dark:text-gray-100">可用的上課日期</legend>
-            <p className="text-xs text-gray-500 dark:text-gray-400">可加多段，包含起訖當天。留空表示任何上課日期都可使用。</p>
+            <p className="text-xs text-gray-500 dark:text-gray-400">
+              {discount?.hny_order_lesson_dates
+                ? '包含起訖當天。每筆付款訂單至少一堂滑雪課符合，該筆滑雪課費才折 3%。'
+                : '可加多段，包含起訖當天。留空表示任何上課日期都可使用。'}
+            </p>
             {lessonDateRanges.map((range, index) => (
               <div key={index} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2">
                 <Field label={`第 ${index + 1} 段開始日期`}>

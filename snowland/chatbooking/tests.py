@@ -1930,6 +1930,34 @@ class ChatBookingOrderIntegrationTests(TestCase):
             input_data={"confirmed": True},
         )
 
+    def test_hny_chat_mixed_dates_confirmation_uses_one_payment_order(self):
+        from datetime import date, datetime
+        from Client.models import ModuleInfo, ModuleSetting
+
+        self.tenant.internal_code = 'snowland'
+        self.tenant.save(update_fields=['internal_code'])
+        module, _ = ModuleInfo.objects.get_or_create(module_sid='booking', defaults={'module_name': '預約'})
+        ModuleSetting.objects.create(client=self.tenant, module=module, settings={'hny_2027_order_lesson_dates': True})
+        self.template.booking_open_date = date(2027, 1, 1)
+        self.template.booking_close_date = date(2027, 4, 1)
+        self.template.course_start_date = date(2027, 1, 1)
+        self.template.course_end_date = date(2027, 4, 1)
+        self.template.save(update_fields=['booking_open_date', 'booking_close_date', 'course_start_date', 'course_end_date'])
+        DiscountCode.objects.create(
+            client=self.tenant, code='2627HNY', discount_type='percent', discount_value=3, apply_scope='ski',
+            lesson_date_ranges=[{'start': '2027-01-05', 'end': '2027-01-22'}, {'start': '2027-02-15', 'end': '2027-02-28'}],
+        )
+        self.complete_values.update(discount_code='2627HNY', course_dates=['2027-01-22', '2027-01-23'])
+        with patch('django.utils.timezone.now', return_value=datetime.fromisoformat('2027-01-02T12:00:00+08:00')):
+            session = self.create_complete_chat_session()
+            draft = make_quote(session)
+            result = self.quote_and_confirm(session, 'hny-mixed-dates')
+        self.assertTrue(result.ok, result.error)
+        reservation = ReservationGroup.objects.get().reservations.get()
+        self.assertEqual(reservation.bookings.count(), 2)
+        self.assertEqual(reservation.payment_amount, draft.quote['total'])
+        self.assertEqual(reservation.discount_amount, reservation.course_fee * 3 // 100)
+
     def test_chat_quote_and_confirmation_recheck_lesson_date_discount(self):
         rule = DiscountCode.objects.create(
             client=self.tenant, code='CHAT-DATES', discount_value=100,
