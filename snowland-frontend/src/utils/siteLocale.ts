@@ -872,7 +872,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   '加入SnowLand官方客服': { en: 'Add SnowLand’s official support account', ja: 'SnowLand公式サポートアカウントを追加' },
   '通知SnowLand': { en: 'Notify SnowLand', ja: 'SnowLandに連絡' },
   '等待SnowLand回覆': { en: 'Wait for SnowLand’s reply', ja: 'SnowLandからの返信を待つ' },
-  '面談': { en: 'Attend an interview', ja: '面接' },
+  '面談': { en: 'Attend an interview', ja: '面談' },
   '錄取通知': { en: 'Receive the application decision', ja: '採用結果の通知' },
   '詳細介紹整理中，課程資訊請以預約頁為準。': { en: 'The detailed profile is being prepared. Refer to the booking page for lesson information.', ja: '詳しい紹介は準備中です。レッスン情報は予約ページでご確認ください。' },
   'Snowboard 單板': { en: 'Snowboard', ja: 'スノーボード' },

@@ -2,7 +2,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
 const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,'package.json')),React=req('react'),ts=req('typescript'),render=req('react-dom/server').renderToStaticMarkup
 function all(node,p,out=[]){if(!node||typeof node!=='object')return out;if(p(node))out.push(node);for(const child of React.Children.toArray(node.props?.children))all(child,p,out);return out}
 function load(file,language){const states=[],refs=[];let cursor=0,refCursor=0;const ctx={exports:{},require:name=>{
- if(name==='react')return{...React,useMemo:fn=>fn(),useEffect:()=>{},useId:()=>':map-test:',useRef:value=>{const index=refCursor++;return refs[index]??(refs[index]={current:value});},useState:initial=>{const index=cursor++;if(!(index in states))states[index]=typeof initial==='function'?initial():initial;return[states[index],value=>states[index]=typeof value==='function'?value(states[index]):value]}}
+ if(name==='react')return{...React,useCallback:fn=>fn,useMemo:fn=>fn(),useEffect:()=>{},useId:()=>':map-test:',useRef:value=>{const index=refCursor++;return refs[index]??(refs[index]={current:value});},useState:initial=>{const index=cursor++;if(!(index in states))states[index]=typeof initial==='function'?initial():initial;return[states[index],value=>states[index]=typeof value==='function'?value(states[index]):value]}}
  if(name.includes('contexts/SiteLocale'))return require('./helpers/site-locale-harness.cjs')(React,language)
  if(name==='./SiteLink')return props=>React.createElement('a',{href:'/snowland'+props.to},props.children)
  throw Error(name)
@@ -126,6 +126,10 @@ for (const {width, height} of [{width: 342, height: 192}, {width: 1200, height: 
 
   for (const target of locations) {
     const expected = locations.filter(({x, y}) => Math.hypot(x - target.x, y - target.y) <= 22);
+    if (expected.length === 1 && map.states[0] === target.slug) {
+      viewportClick(map.render(props))(pointerEvent(target.x, target.y));
+      assert.equal(map.states[0], null, 'A second click hides the selected card');
+    }
     viewportClick(map.render(props))(pointerEvent(target.x, target.y));
     const chooser = chooserIn(map.render(props));
     if (expected.length > 1) {
@@ -135,7 +139,7 @@ for (const {width, height} of [{width: 342, height: 192}, {width: 1200, height: 
       assert.deepEqual(options.map(({props}) => props.children[0]), expected.map(({slug}) => slug));
       assert.ok(options.length < 14, 'Distant pins stay out of the chooser');
       options.find(({props}) => props.children[0] === target.slug).props.onClick();
-      assert.equal(focusedMarker, expected[0].slug, 'Closing the chooser restores a marker focus');
+      assert.equal(focusedMarker, target.slug, 'Selection focuses the chosen marker');
     } else {
       assert.ok(!chooser, 'An isolated marker is picked directly');
     }
@@ -144,14 +148,6 @@ for (const {width, height} of [{width: 342, height: 192}, {width: 1200, height: 
   }
 
   const teine = locations.find(({slug}) => slug === 'teine');
-  viewportClick(map.render(props))(pointerEvent(teine.x, teine.y, {dataset: {resortMarker: 'teine'}}));
-  const chooser = chooserIn(map.render(props));
-  assert.ok(chooser, 'Teine overlaps another marker at the default zoom');
-  let prevented = false;
-  chooser.props.onKeyDown({key: 'Escape', preventDefault: () => { prevented = true; }});
-  assert.equal(focusedMarker, 'teine');
-  assert.ok(prevented && !chooserIn(map.render(props)), 'Escape closes the chooser');
-
   displayScale = 12;
   viewportClick(map.render(props))(pointerEvent(teine.x * 12, teine.y * 12));
   assert.equal(map.states[0], 'teine');
@@ -187,3 +183,129 @@ for (const [language, heading, close] of [
   assert.ok(!chooserIn(map.render(props)));
 }
 console.log('PASS all 14 default map pins, local hit testing, direct zoom selection and keyboard-accessible chooser in all three languages');
+
+// Exercise the component with real React effects and DOM focus across the map and its controls.
+const dom = new (req('jsdom').JSDOM)('<button id="outside">Outside</button><div id="map"></div>', {pretendToBeVisual: true});
+const {window} = dom;
+const {document} = window;
+const previousGlobals = {window: global.window, document: global.document, IS_REACT_ACT_ENVIRONMENT: global.IS_REACT_ACT_ENVIRONMENT};
+Object.assign(global, {window, document, IS_REACT_ACT_ENVIRONMENT: true});
+window.HTMLElement.prototype.scrollIntoView = () => {};
+const {act} = React;
+const app = req('react-dom/client').createRoot(document.querySelector('#map'));
+const translations = require('./helpers/site-locale-harness.cjs')(React);
+let locale = 'zh-Hant';
+const scope = {
+  exports: {}, window, document, setTimeout, clearTimeout,
+  require(name) {
+    if (name === 'react') return React;
+    if (name === '../../contexts/SiteLocale') {
+      return {useSiteLocale: () => ({
+        locale,
+        t: (text, values) => translations.translateSiteText(locale, text, values),
+      })};
+    }
+    if (name === './SiteLink') return props => React.createElement('a', {href:props.to}, props.children);
+    throw Error(name);
+  },
+};
+const mapSource = fs.readFileSync(path.join(root,'src/components/site/HokkaidoMap.jsx'),'utf8');
+vm.runInNewContext(ts.transpileModule(mapSource, {
+  compilerOptions: {jsx:ts.JsxEmit.React, module:ts.ModuleKind.CommonJS, esModuleInterop:true},
+}).outputText, scope);
+const MapView = scope.exports.default;
+
+try {
+  const names = ['tomamu', 'kamui', 'teine'];
+  const mapResorts = names.map(slug => ({...resort, slug, nameChinese:slug, tags:[]}));
+  const renderMap = () => act(() => app.render(React.createElement(MapView, {resorts:mapResorts, initialActiveSlug:'teine'})));
+  renderMap();
+  const findPin = (slug) => document.querySelector('[data-resort-marker="' + slug + '"]');
+  const zoom = (label) => document.querySelector('button[aria-label="' + label + '"]');
+  const viewport = zoom('放大地圖').parentElement.parentElement;
+  const chooser = () => document.querySelector('#map section');
+  const selected = () => names.find(slug => findPin(slug).getAttribute('aria-pressed') === 'true');
+  [100,119,230].forEach((x,index) => {
+    findPin(names[index]).getBoundingClientRect = () => ({left:x-8,top:92,width:16,height:16});
+  });
+
+  const mouse = (type, node, x) => {
+    const event = new window.MouseEvent(type, {bubbles:true, cancelable:true, clientX:x, clientY:100, detail:1});
+    Object.defineProperties(event, {pointerType:{value:'mouse'}, isPrimary:{value:true}});
+    node.dispatchEvent(event);
+  };
+  const click = (x, node = viewport, fromX = x, fromNode = node, toNode = node) => act(() => {
+    mouse('pointerdown',fromNode,fromX);
+    mouse('pointerup',toNode,x);
+    mouse('click',node,x);
+  });
+
+  click(100,viewport,20,viewport,findPin('tomamu'));
+  assert.ok(!chooser(), 'Dragging from empty map to an overlap must not open the list');
+  assert.equal(selected(),'teine');
+  click(100,viewport,230,findPin('teine'),findPin('tomamu'));
+  assert.ok(!chooser(), 'Dragging between markers must not open the list');
+  assert.equal(selected(),'teine');
+  click(220,viewport,100,findPin('tomamu'));
+  assert.ok(!chooser(), 'Dragging beside a marker must not open the list');
+  assert.equal(selected(),'teine','Dragging beside the active marker must not toggle it');
+  click(224,viewport,230,findPin('teine'));
+  assert.equal(selected(),undefined,'A six-pixel movement still counts as a click');
+  click(230,findPin('teine'));
+  assert.equal(selected(),'teine');
+  click(230,findPin('teine'));
+  assert.equal(selected(),undefined,'A repeated pointer click hides the card');
+  click(230,findPin('teine'));
+
+  const openChooser = () => {
+    click(100,findPin('tomamu'));
+    assert.ok(chooser(),'The overlapping markers open a chooser');
+  };
+  openChooser();
+  assert.equal(document.activeElement,chooser().querySelector('li button'),'Opening the chooser focuses its first option');
+  act(() => chooser().querySelectorAll('li button')[1].click());
+  assert.equal(selected(),'kamui');
+  assert.equal(document.activeElement,findPin('kamui'),'Choosing an option returns focus to its marker');
+  openChooser();
+  const outside = document.querySelector('#outside');
+  outside.focus();
+  act(() => outside.dispatchEvent(new window.KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true})));
+  assert.ok(!chooser(),'Escape closes the chooser even after focus leaves it');
+  assert.equal(document.activeElement,findPin('tomamu'));
+
+  openChooser();
+  locale = 'ja';
+  renderMap();
+  assert.ok(!chooser(),'Changing the language closes the chooser on the same mounted map');
+  locale = 'zh-Hant';
+  renderMap();
+
+  for (const label of ['放大地圖','縮小地圖']) {
+    openChooser();
+    act(() => zoom(label).click());
+    assert.ok(!chooser(),label+' closes the chooser');
+  }
+  openChooser();
+  const pinch = (type,touches) => {
+    const event = new window.Event(type,{bubbles:true,cancelable:true});
+    Object.defineProperty(event,'touches',{value:touches});
+    viewport.dispatchEvent(event);
+  };
+  act(() => pinch('touchstart',[{clientX:80,clientY:100},{clientX:120,clientY:100}]));
+  assert.ok(!chooser(),'Starting a two-finger pinch closes the chooser');
+  act(() => pinch('touchmove',[{clientX:60,clientY:100},{clientX:140,clientY:100}]));
+  assert.match(viewport.querySelector('img').parentElement.style.transform,/scale\(2\)/);
+  act(() => pinch('touchend',[]));
+
+  // The bot layout places this card inside the click-listening viewport.
+  const cardText = document.querySelector('#map .hidden[aria-live="polite"] .font-display');
+  assert.ok(cardText);
+  click(100,cardText);
+  assert.ok(!chooser(),'Clicking text on the card does not reach overlapping markers behind it');
+  assert.equal(selected(),'kamui');
+} finally {
+  act(() => app.unmount());
+  dom.window.close();
+  Object.assign(global, previousGlobals);
+}
+console.log('PASS pointer drag threshold, chooser focus and Escape, language change, zoom controls, pinch, and card click isolation');

@@ -1,5 +1,5 @@
 import {useSiteLocale} from '../../contexts/SiteLocale';
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import SiteLink from './SiteLink';
 
 const markerPositions = {
@@ -23,7 +23,7 @@ const markerPositions = {
 const markerHitRadius = 22;
 
 function HokkaidoMap({ resorts, initialActiveSlug }) {
-  const {t} = useSiteLocale();
+  const {t, locale} = useSiteLocale();
   const preferredSlug = useMemo(() => (
     resorts.some((resort) => resort.slug === initialActiveSlug)
       ? initialActiveSlug
@@ -41,6 +41,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
   const cardRef = useRef(null);
   const markerRefs = useRef({});
   const pointerPosition = useRef(null);
+  const pressStart = useRef(null);
   const pinchStateRef = useRef({
     initialDistance: 0,
     initialScale: 1,
@@ -82,21 +83,36 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
     return `${centerLeft}% ${centerTop}%`;
   }, [resorts]);
 
+  const closeChooser = useCallback((focusSlug = chooser?.triggerSlug) => {
+    markerRefs.current[focusSlug]?.focus({ preventScroll: true });
+    setChooser(null);
+  }, [chooser]);
+
   useEffect(() => {
     if (!chooser || !chooserRef.current) return;
     chooserRef.current.querySelector("li button")?.focus({ preventScroll: true });
     chooserRef.current.scrollIntoView({ block: "nearest" });
-  }, [chooser]);
+    const handleEscape = (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      closeChooser();
+    };
+    document.addEventListener("keydown", handleEscape);
+    return () => document.removeEventListener("keydown", handleEscape);
+  }, [chooser, closeChooser]);
 
-  const closeChooser = () => {
-    markerRefs.current[chooser.triggerSlug]?.focus({ preventScroll: true });
-    setChooser(null);
-  };
+  // The names in an open list belong to the language it was opened in.
+  useEffect(() => setChooser(null), [locale]);
 
   const handleMapClick = (event) => {
     // Touch click coordinates can be adjusted to an adjacent interactive element.
     const { clientX, clientY } = pointerPosition.current ?? event;
     pointerPosition.current = null;
+    const start = pressStart.current;
+    pressStart.current = null;
+    // Releasing a mouse drag also fires a click on the map; only a press in place selects.
+    if (start && Math.hypot(clientX - start.x, clientY - start.y) > 6) return;
+    if (cardRef.current?.contains(event.target)) return;
     const control = event.target.closest("button, a");
     if (event.detail === 0 || (control && !control.dataset.resortMarker)) return;
 
@@ -111,7 +127,10 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
       setChooser({ resorts: nearby, triggerSlug: control?.dataset.resortMarker ?? nearby[0].slug });
     } else {
       setChooser(null);
-      if (nearby.length === 1) setActiveSlug(nearby[0].slug);
+      if (nearby.length === 1) {
+        const { slug } = nearby[0];
+        setActiveSlug((current) => current === slug ? null : slug);
+      }
     }
   };
 
@@ -228,14 +247,20 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
       <div
         className="relative aspect-[16/9] w-full overflow-hidden rounded-sm bg-transparent"
         onClick={handleMapClick}
-        onPointerDown={() => { pointerPosition.current = null; }}
+        onPointerDown={({ clientX, clientY, pointerType }) => {
+          pointerPosition.current = null;
+          pressStart.current = pointerType === "touch" ? null : { x: clientX, y: clientY };
+        }}
         onPointerUp={(event) => {
-          if (event.isPrimary && event.pointerType === "touch") {
+          if (event.isPrimary) {
             const { clientX, clientY } = event;
             pointerPosition.current = { clientX, clientY };
           }
         }}
-        onPointerCancel={() => { pointerPosition.current = null; }}
+        onPointerCancel={() => {
+          pointerPosition.current = null;
+          pressStart.current = null;
+        }}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
@@ -375,16 +400,10 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
           ref={chooserRef}
           aria-label={t("選擇雪場標記")}
           className="relative z-20 scroll-mt-28 rounded-sm border border-[#d7dde3] bg-white p-4 shadow-sm"
-          onKeyDown={(event) => {
-            if (event.key === "Escape") {
-              event.preventDefault();
-              closeChooser();
-            }
-          }}
         >
           <div className="flex flex-wrap items-center justify-between gap-x-3">
             <h3 className="font-semibold text-[#1f2937]">{t("選擇雪場標記")}</h3>
-            <button type="button" className="min-h-11 px-2 text-sm font-semibold text-[#2b5f8f]" onClick={closeChooser}>
+            <button type="button" className="min-h-11 px-2 text-sm font-semibold text-[#2b5f8f]" onClick={() => closeChooser()}>
               {t("關閉")}
             </button>
           </div>
@@ -393,7 +412,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
               <li key={resort.slug}>
                 <button type="button" className="min-h-11 w-full rounded-sm border border-[#d7dde3] px-3 py-2 text-left font-semibold text-[#2b5f8f] hover:bg-[#eef3f8]"
                   onClick={() => {
-                    closeChooser();
+                    closeChooser(resort.slug);
                     setActiveSlug(resort.slug);
                   }}
                 >
