@@ -4286,7 +4286,8 @@ function Step3Confirmation({
               value={discountCode}
               onChange={(e) => setDiscountCode(e.target.value)}
               aria-invalid={Boolean(discountPreview?.discount_code_error)}
-              aria-describedby={discountPreview?.discount_code_error ? 'checkout-discount-error' : undefined}
+              aria-describedby={discountPreview?.discount_code_error ? 'checkout-discount-error'
+                : discountPreview?.order_date_notice ? 'checkout-discount-date-notice' : undefined}
               disabled={isPaid}
               className="w-full px-3 py-2 rounded-sm border border-[#e2e8f0] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#2b5f8f]/30"
             />
@@ -4295,6 +4296,9 @@ function Step3Confirmation({
             )}
             {!isPaid && discountPreview?.discount_code_error && discountCode.trim() && (
               <p id="checkout-discount-error" role="alert" className="mt-1 text-xs text-red-600">{discountPreview.discount_code_error}</p>
+            )}
+            {!isPaid && discountPreview?.order_date_notice && (
+              <p id="checkout-discount-date-notice" role="status" className="mt-1 text-xs text-[#465d74]">{discountPreview.order_date_notice}</p>
             )}
           </div>}
 

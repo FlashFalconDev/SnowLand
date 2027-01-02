@@ -273,6 +273,7 @@ export interface DiscountPreviewResponse {
   item_discount_amounts: number[]
   applied_discounts: DiscountPreviewDiscount[]
   discount_code_error?: string
+  order_date_notice?: string
   is_new_customer?: boolean
   loyalty?: { enabled: boolean; available: number; revision: number; redemption_rate: string; discount: number; error: string; referrals_enabled: boolean }
 }
