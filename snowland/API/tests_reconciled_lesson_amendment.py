@@ -15,6 +15,7 @@ from rest_framework.test import APIClient
 
 from API import tests_order_group_merge
 from API.tests_insurance_identity import NATIONAL, NEW_RESIDENT
+from Client.models import ModuleInfo, ModuleSetting
 from Coach.models import Coach
 from Control.models import TenantStaffMembership
 from Coursekit.models import CoursePricing
@@ -822,6 +823,13 @@ class ReconciledLessonAmendmentTests(TestCase):
         self.assertEqual(self.snapshot(), after)
         self.assertEqual(self.target.bookings.live().count(), 3)
         self.assign(past=True)
+        booking_module, _ = ModuleInfo.objects.get_or_create(
+            module_sid='booking', defaults={'module_name': 'QA Booking'},
+        )
+        first_date = self.target.bookings.live().earliest('date').date
+        ModuleSetting.objects.create(client=self.tenant, module=booking_module, settings={
+            'lesson_completion_first_lesson_date': first_date.isoformat(),
+        })
         seed_completion_evidence(self.target)
         new_booking.refresh_from_db()
         CourseAlbumAsset.objects.filter(booking=new_booking, media_type='photo').delete()
