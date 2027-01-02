@@ -845,6 +845,7 @@ def make_quote(session):
         "item_subtotals": summary["item_subtotals"],
         "item_discount_amounts": summary["item_discount_amounts"],
         "applied_discounts": summary["applied_discounts"],
+        **({"order_date_notice": summary["order_date_notice"]} if summary.get("order_date_notice") else {}),
         "is_new_customer": summary["is_new_customer"],
         "currency": "TWD",
         "expires_in_seconds": 900,
