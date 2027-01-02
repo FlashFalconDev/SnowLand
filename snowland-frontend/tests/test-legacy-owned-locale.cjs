@@ -42,6 +42,10 @@ for(const language of ['en','ja']){
  }
  const edited=renderToStaticMarkup(app.layout('join-us',{...values,join_054:'原有客戶副標',join_085:'招募職位'}));
  assert.ok(edited.includes('原有客戶副標')&&edited.includes('>招募職位<'),'Custom copy for the slot is left as entered');
+ if (language==='ja') {
+  assert.equal(app.t('面談'),'面談');
+  assert.ok(recruitment.includes('>面談<'),'A Japanese interview label keeps its wording');
+ }
  assert.ok(recruitment.includes(language==='en'?'Show photo 2':'写真2枚目を表示'));
 }
 console.log('PASS actual legacy owned UI en/ja: loading/error/empty/updating, TOC collapse/reopen/44px, original CMS titles and body preserved');

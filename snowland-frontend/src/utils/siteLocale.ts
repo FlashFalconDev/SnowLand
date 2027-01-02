@@ -762,7 +762,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   '加入SnowLand官方客服': { en: 'Add SnowLand’s official support account', ja: 'SnowLand公式サポートアカウントを追加' },
   '通知SnowLand': { en: 'Notify SnowLand', ja: 'SnowLandに連絡' },
   '等待SnowLand回覆': { en: 'Wait for SnowLand’s reply', ja: 'SnowLandからの返信を待つ' },
-  '面談': { en: 'Attend an interview', ja: '面接' },
+  '面談': { en: 'Attend an interview', ja: '面談' },
   '錄取通知': { en: 'Receive the application decision', ja: '採用結果の通知' },
   '招募職位': { en: 'Open positions', ja: '募集職種' },
   '招募對象': { en: 'Who can apply', ja: '募集対象' },
