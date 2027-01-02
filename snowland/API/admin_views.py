@@ -30,6 +30,7 @@ from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 from django.shortcuts import get_object_or_404
 from calendar import monthrange
+from contextlib import nullcontext
 from datetime import timedelta, datetime, date, time
 from collections import Counter, defaultdict
 from collections.abc import Mapping
@@ -123,6 +124,9 @@ from booking.coach_pre_course_summary import (
 )
 
 from .finance_visibility import with_archived_lines
+from .insurance_list_timing import (
+    InsuranceListTiming, RESPONSE_HEADER as INSURANCE_TIMING_HEADER, ROUTE as INSURANCE_LIST_ROUTE,
+)
 from .payroll_display import PayrollConsoleStatementSerializer
 from .admin_serializers import (
     BookingClosureAdminSerializer,
@@ -369,6 +373,11 @@ def _is_headquarters(request):
         return True
     profile = staff_profile(request.user, request.tenant)
     return bool(getattr(request, 'can_view_all_campuses', False) and profile and profile.role == 'hq_admin')
+
+
+def _may_adjust_lesson_coach_fee(request):
+    from .admin_permissions import can_negotiate_resort_difference
+    return _is_headquarters(request) and can_negotiate_resort_difference(request.user, request.tenant)
 
 
 def _require_headquarters(request):
@@ -718,6 +727,34 @@ class SiteContentAdminViewSet(ModelViewSet):
         'site_about', 'site_coaches', 'site_campaigns', 'site_reviews', 'site_media',
         'site_tracking', 'site_structure', 'course_documents', 'checkout_policies',
     )
+
+    @action(detail=False, methods=['get'], url_path='article-image-config')
+    def article_image_config(self, request, *args, **kwargs):
+        if 'site_guides' not in self._content_permissions():
+            raise PermissionDenied('沒有攻略文章的管理權限')
+        from .article_image_storage import UPLOAD_DISABLED, article_image_bucket
+
+        enabled = bool(article_image_bucket())
+        return Response({'code': 200, 'data': {
+            'enabled': enabled,
+            'max_bytes': settings.COACH_PHOTO_MAX_BYTES,
+            'message': '' if enabled else UPLOAD_DISABLED,
+        }})
+
+    @action(detail=False, methods=['post'], url_path='upload-article-image', parser_classes=[MultiPartParser])
+    def upload_article_image(self, request, *args, **kwargs):
+        if 'site_guides' not in self._content_permissions():
+            raise PermissionDenied('沒有攻略文章的管理權限')
+        from .article_image_storage import ArticleImageUnavailable, upload_article_image
+        from .coach_photo_storage import CoachPhotoError
+
+        try:
+            url = upload_article_image(request.FILES.get('image'), tenant_id=request.tenant.pk)
+        except CoachPhotoError as exc:
+            return Response({'code': 400, 'msg': str(exc)}, status=400)
+        except ArticleImageUnavailable as exc:
+            return Response({'code': 503, 'msg': str(exc)}, status=503)
+        return Response({'code': 200, 'data': {'url': url}})
 
     @action(detail=False, methods=['get'], url_path='waiver-current')
     def waiver_current(self, request, *args, **kwargs):
@@ -1719,6 +1756,39 @@ class CourseTemplateAdminViewSet(ModelViewSet):
     permission_classes = [IsTenantManager]
     permission_key = 'course_types'
 
+    @action(detail=True, methods=['get', 'patch'], url_path='lesson-coach-fee')
+    @transaction.atomic
+    def lesson_coach_fee(self, request, *args, **kwargs):
+        from Client.models import ModuleSetting
+        from booking.lesson_coach_fees import POLICY_KEY, policy_for, template_waives
+
+        tenant = request.tenant
+        if request.method == 'PATCH':
+            Client.objects.select_for_update().get(pk=tenant.pk)
+        template = self.get_object()
+        policy = policy_for(tenant)
+        enabled = bool(policy is not None and _may_adjust_lesson_coach_fee(request)
+                       and _course_templates_for_request(request, tenant).filter(pk=template.pk).exists())
+        if request.method == 'PATCH':
+            if not enabled:
+                raise PermissionDenied('此課程模板不可調整指定費預設')
+            if not isinstance(request.data, dict) or set(request.data) != {'mode'} or request.data['mode'] not in ('inherit', 'waive'):
+                raise ValidationError({'mode': '請選擇沿用或免收'})
+            module_setting = ModuleSetting.objects.select_for_update().get(
+                client=tenant, module__module_sid='booking', module__is_active=True, is_active=True,
+            )
+            templates = policy.get('templates', {})
+            templates = dict(templates) if isinstance(templates, dict) else {}
+            if request.data['mode'] == 'waive':
+                templates[str(template.pk)] = 'waive'
+            else:
+                templates.pop(str(template.pk), None)
+            policy = {**policy, 'templates': templates}
+            module_setting.settings = {**module_setting.settings, POLICY_KEY: policy}
+            module_setting.save(update_fields=['settings'])
+        return Response({'enabled': enabled, 'mode': 'waive' if enabled and template_waives(policy, template.pk)
+                         else 'inherit'}, headers={'Cache-Control': 'no-store'})
+
     @action(detail=False, methods=['get'], url_path='editor-options')
     def editor_options(self, request, client_code=None):
         tenant = request.tenant
@@ -2285,11 +2355,23 @@ class OrderAdminViewSet(ModelViewSet):
                 'invalidated_at': None})
             return Response({'code': 200, 'data': data(group), 'msg': '已確認，之後符合條件的付款完成 Email 才會顯示此姓名。'})
 
+    def _covers_lesson_fee_templates(self, group, changes):
+        tenant = self.request.tenant
+        visible = _visible_course_templates_for_request(self.request, tenant)
+        template_ids = {course['template_id'] for change in changes for course in change['courses']}
+        live = Booking.objects.live().filter(reservation__group=group).exclude(
+            reservation__status__in=('cancelled', 'deleted'),
+        )
+        return (self._covers_every_course(group)
+                and not live.exclude(course_template_id__in=visible.values('pk')).filter(course_template__isnull=False).exists()
+                and visible.filter(pk__in=template_ids).count() == len(template_ids))
+
     @action(detail=True,methods=['post'],url_path='amendment-quote')
     def amendment_quote(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication
         from .order_amendments import (
-            AmendmentQuoteInput, amendment_closure_warnings, quote_order_amendment, require_amendment_fee_permissions,
+            AmendmentQuoteInput, amendment_closure_warnings, has_lesson_fee_input, quote_order_amendment,
+            require_amendment_fee_permissions,
         )
         SessionAuthentication().enforce_csrf(request)
         require_amendment_fee_permissions(request, request.data)
@@ -2297,6 +2379,9 @@ class OrderAdminViewSet(ModelViewSet):
         serializer=AmendmentQuoteInput(data=request.data)
         serializer.is_valid(raise_exception=True)
         from .order_amendment_coach_conflicts import AmendmentCoachConflict, log_blocked_coaches
+        changes = serializer.validated_data['changes']
+        if has_lesson_fee_input(changes) and not self._covers_lesson_fee_templates(group, changes):
+            raise PermissionDenied('訂單堂次超出可調整的校區或模板範圍')
         try:
             result=quote_order_amendment(group,serializer.validated_data,request.user)
         except AmendmentCoachConflict as error:
@@ -2376,7 +2461,10 @@ class OrderAdminViewSet(ModelViewSet):
         from .order_amendments import amendment_editor_options, negotiated_difference_block_reason
 
         group = self.get_object()
-        options = amendment_editor_options(group, request.user)
+        from booking.lesson_coach_fees import policy_for
+        can_override = _may_adjust_lesson_coach_fee(request) and self._covers_lesson_fee_templates(group, [])
+        options = amendment_editor_options(group, request.user, show_lesson_fees=can_override)
+        options['lesson_coach_fee_enabled'] = bool(can_override and policy_for(group.client) is not None)
         if can_negotiate_resort_difference(request.user, request.tenant):
             options['negotiated_difference_available'] = not negotiated_difference_block_reason(
                 group, group.latest_live_payment(),
@@ -2417,7 +2505,10 @@ class OrderAdminViewSet(ModelViewSet):
         serializer=AmendmentConfirmInput(data=request.data);serializer.is_valid(raise_exception=True)
         from .order_amendment_coach_conflicts import AmendmentCoachConflict, log_blocked_coaches
         try:
-            row,duplicate=confirm_order_amendment(request,kwargs['pk'],serializer.validated_data,self.get_queryset())
+            row,duplicate=confirm_order_amendment(
+                request, kwargs['pk'], serializer.validated_data, self.get_queryset(),
+                lesson_fee_scope=self._covers_lesson_fee_templates,
+            )
         except AmendmentCoachConflict as error:
             log_blocked_coaches(phase='confirm', actor_id=request.user.pk, order_id=kwargs['pk'], blocked=[error.blocked_coach])
             raise
@@ -4524,6 +4615,18 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
     serializer_class = InsuranceRecordAdminSerializer
     permission_classes = [IsTenantManager]
     permission_key = 'insurance_records'
+    _list_timing = None
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        if self._list_timing is not None:
+            timing_id = self._list_timing.emit(response.status_code)
+            if timing_id is not None:
+                response[INSURANCE_TIMING_HEADER] = timing_id
+        return response
+
+    def _measure_list_phase(self, phase):
+        return self._list_timing.measure(phase) if self._list_timing is not None else nullcontext()
 
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
@@ -4708,7 +4811,10 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
 
         params = request.query_params
         evaluator = self.get_serializer_class()(context=context)
-        scoped_rows = [self._insurance_summary(evaluator, member) for member in self.get_queryset()]
+        # QuerySet.__iter__ evaluates the query and prefetches before yielding rows.
+        with self._measure_list_phase('list_query_ms'):
+            members = iter(self.get_queryset())
+        scoped_rows = [self._insurance_summary(evaluator, member) for member in members]
         rows = scoped_rows
         status_filter = params.get('status')
         if request.tenant.internal_code == 'snowland':
@@ -4788,6 +4894,9 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             # most course days from that tab's calendar.
             return Response({'code': 400, 'msg': self.PAGING_REQUIRED_MSG, 'error': 'paging_required'},
                             status=status.HTTP_400_BAD_REQUEST)
+        if (request.method == 'GET' and request.path_info == INSURANCE_LIST_ROUTE
+                and request.tenant.internal_code == 'snowland' and params.get('export') != 'csv'):
+            self._list_timing = InsuranceListTiming()
         context = {**self.get_serializer_context(), 'insurance_access': insurance_record_access(request), 'waiver_documents': {}}
         scoped_rows, status_rows, filtered_rows, rows = self._filtered_summaries(request, context)
         course_date = self._course_date_param(request)
@@ -4813,8 +4922,10 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         page_members = [row['member'] for row in rows[start:start + page_size]]
         serializer = self.get_serializer_class()(page_members, many=True, context=context)
         enabled, _ = insurance_eligibility_settings(request.tenant)
-        data = serializer.data
-        order_summaries = self._add_order_summaries(data, context, scoped_rows=scoped_rows if snowland else None)
+        with self._measure_list_phase('page_serializer_ms'):
+            data = serializer.data
+        with self._measure_list_phase('order_summary_ms'):
+            order_summaries = self._add_order_summaries(data, context, scoped_rows=scoped_rows if snowland else None)
         return Response({'code': 200, 'msg': 'OK', 'data': {
             'list': data,
             'total': total,
@@ -5594,7 +5705,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def calculate(self, request, *args, **kwargs):
-        from .payroll_batches import calculate_payroll_item
+        from .payroll_batches import PayrollRestoreConfirmation, calculate_payroll_item
 
         allow_empty_draft = request.data.get('allow_empty_draft') is True
         if 'allow_empty_draft' in request.data and (
@@ -5614,9 +5725,18 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         except (Coach.DoesNotExist, Campus.DoesNotExist, TypeError, ValueError) as exc:
             return Response({'code': 400, 'msg': str(exc) or '請檢查教練、校區與日期'}, status=400)
 
-        result, saved_id = calculate_payroll_item(campus, {
-            'mode': 'coaches', 'period_start': period_start, 'period_end': period_end,
-        }, coach.pk, allow_empty_draft=allow_empty_draft)
+        selection = {'mode': 'coaches', 'period_start': period_start, 'period_end': period_end}
+        if 'restore_token' in request.data:
+            if set(request.data) != {'coach', 'campus', 'period_start', 'period_end', 'restore_token'}:
+                raise ValidationError('還原確認須對應一位教練及一個封存批次')
+            confirmation = PayrollRestoreConfirmation(data={
+                'coach_id': coach.pk, 'token': request.data['restore_token'],
+            })
+            confirmation.is_valid(raise_exception=True)
+            selection['restore_confirmations'] = {coach.pk: confirmation.validated_data['token']}
+        result, saved_id = calculate_payroll_item(
+            campus, selection, coach.pk, actor=request.user, allow_empty_draft=allow_empty_draft,
+        )
         if saved_id is None:
             return Response({'code': 400, 'msg': result['reason']}, status=400)
         statement = self.get_queryset().get(pk=saved_id)
@@ -5636,12 +5756,12 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=window['campus'])
         if campus.pk not in _campus_ids(request):
             raise PermissionDenied('不能結算其他校區')
-        preview = payroll_preview(campus, window['period_start'], window['period_end'])
+        preview = payroll_preview(campus, window['period_start'], window['period_end'], actor=request.user)
         return Response({'code': 200, 'data': preview})
 
     @action(detail=False, methods=['post'], url_path='batch-calculate')
     def batch_calculate(self, request, *args, **kwargs):
-        from .payroll_batches import PayrollBatchInput, calculate_payroll_batch
+        from .payroll_batches import PayrollBatchInput, PayrollRestoreConfirmationRequired, calculate_payroll_batch
 
         payload = PayrollBatchInput(data=request.data)
         payload.is_valid(raise_exception=True)
@@ -5650,7 +5770,10 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         if campus.pk not in _campus_ids(request):
             raise PermissionDenied('不能結算其他校區')
 
-        results, saved_ids = calculate_payroll_batch(campus, selection)
+        try:
+            results, saved_ids = calculate_payroll_batch(campus, selection, actor=request.user)
+        except PayrollRestoreConfirmationRequired as exc:
+            return Response({'code': 409, 'msg': str(exc)}, status=409)
         statements = self.get_queryset().filter(pk__in=saved_ids)
         return Response({
             'code': 200, 'data': {'results': results, 'statements': self.get_serializer(statements, many=True).data},
@@ -5737,6 +5860,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         return {
             **super().get_serializer_context(),
             'staff_link_edit_enabled': staff_booking_link_edit_enabled(self.request.tenant),
+            'can_adjust_lesson_fee': _may_adjust_lesson_coach_fee(self.request),
         }
 
     def _can_manage_holds(self):
@@ -5770,6 +5894,11 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         # Price on the server, same as edits, so the stored 原小計 and the
         # quoted total match what checkout will charge from the start.
         snapshot, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer)
+        from booking.staff_link_snapshot import has_staff_fee_overrides
+        if has_staff_fee_overrides(snapshot) and request.data.get('expected_quote') != {
+            'subtotal': preview['subtotal'], 'total': preview['total'],
+        }:
+            return Response({'msg': '請重新試算並確認逐堂指定費'}, status=409)
         slots = []
         transfers = []
         if choice and staff_booking_link_hold_enabled(request.tenant) and serializer.validated_data.get('is_active', True):
@@ -5798,7 +5927,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         version = request.data.get('snapshot_version', default)
         return type(version) is int and version == link.snapshot_version
 
-    def _price_cart(self, link, serializer):
+    def _price_cart(self, link, serializer, *, lock_resorts=True):
         from booking.api_views import PriceCalculationError
         from booking.staff_link_snapshot import staff_cart_price_preview
         from booking.tenant_scope import require_open_booking_resorts
@@ -5807,8 +5936,13 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         campus = serializer.validated_data.get('campus') or (link.campus if link.campus_id else None)
         self._check_cart_coaches(link.client, campus, snapshot)
         try:
-            require_open_booking_resorts((item['resort'] for item in snapshot), client=link.client)
-            return staff_cart_price_preview(link, snapshot)
+            require_open_booking_resorts(
+                (item['resort'] for item in snapshot), client=link.client, for_update=lock_resorts,
+            )
+            from booking.staff_link_snapshot import approved_staff_fee_snapshot
+            return staff_cart_price_preview(
+                link, approved_staff_fee_snapshot(link, snapshot, self.request.user.pk),
+            )
         except CoachOutsideEmployment as exc:
             raise ValidationError({'cart_snapshot': outside_employment_message(exc.coach, exc.lesson_dates)}) from exc
         except (PriceCalculationError, ValueError, KeyError, TypeError) as exc:
@@ -5833,6 +5967,15 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
             except CoachEligibilityError as exc:
                 raise ValidationError({'cart_snapshot': str(exc), 'reason_codes': exc.reason_codes}) from exc
 
+    @action(detail=False, methods=['post'], url_path='preview-new')
+    def preview_new(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if _campus_ids(request) and serializer.validated_data['campus'].pk not in _campus_ids(request):
+            raise PermissionDenied('不能為其他校區建立訂課連結')
+        _, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer, lock_resorts=False)
+        return Response(preview)
+
     @action(detail=True, methods=['post'], url_path='preview')
     @transaction.atomic
     def preview(self, request, *args, **kwargs):
@@ -5842,7 +5985,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         serializer = self._edit_serializer(request, link)
         if 'cart_snapshot' not in serializer.validated_data:
             raise ValidationError({'cart_snapshot': '請先為客人選好至少一堂課'})
-        _, preview = self._price_cart(link, serializer)
+        _, preview = self._price_cart(link, serializer, lock_resorts=False)
         return Response(preview)
 
     @transaction.atomic
@@ -5855,7 +5998,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         preview = None
         if 'cart_snapshot' in serializer.validated_data:
             snapshot, preview = self._price_cart(link, serializer)
-            if snapshot != public_staff_cart_snapshot(link.cart_snapshot):
+            if snapshot != public_staff_cart_snapshot(link.cart_snapshot, include_staff_fee=True):
                 if not self._version_matches(request, link):
                     return Response({'msg': '連結已更新，請重新開啟修改'}, status=409)
                 changes['snapshot_version'] = link.snapshot_version + 1
@@ -5889,6 +6032,11 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         elif 'expires_at' in serializer.validated_data:
             update_hold_expiration(link, holds, serializer.validated_data['expires_at'])
         serializer.save(**changes)
+        if not active:
+            LogEntry.objects.create(
+                user=request.user, content_type=ContentType.objects.get_for_model(link), object_id=str(link.pk),
+                object_repr=f'代客訂課連結 #{link.pk}', action_flag=CHANGE, change_message='停用代客訂課連結',
+            )
         if new_slots:
             create_holds(link, new_slots, request.user, transfers=transfers)
         return Response({**serializer.data, 'price_preview': preview})
@@ -5916,8 +6064,10 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
 
     def list(self, request, *args, **kwargs):
         response = wrap_list(self.get_queryset(), self.get_serializer_class(), request, self.get_serializer_context())
+        from booking.lesson_coach_fees import policy_for
         can_manage = self._can_manage_holds()
         response.data['data'].update({
+            'can_adjust_lesson_fee': _may_adjust_lesson_coach_fee(request) and policy_for(request.tenant) is not None,
             'can_create_hold': can_manage and staff_booking_link_hold_enabled(request.tenant),
             'can_release_hold': can_manage,
         })

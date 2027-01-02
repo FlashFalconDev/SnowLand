@@ -245,7 +245,9 @@ const createBookingStore = (storageKey: string, staffDraft = false) => create<Bo
             ...group,
             courses: updatedCourses,
             courseFee: calculateGroupTotalPrice(updatedCourses) ?? 0,
-            coachFee: scalePerCourseFee(group.coachFee, originalCourseCount, updatedCourses.length),
+            coachFee: group.courses.every(course => typeof course.coachFee === 'number')
+              ? updatedCourses.reduce((sum, course) => sum + (course.coachFee ?? 0), 0)
+              : scalePerCourseFee(group.coachFee, originalCourseCount, updatedCourses.length),
             languageFee: scalePerCourseFee(group.languageFee, originalCourseCount, updatedCourses.length),
             equipmentRentalFee: scalePerCourseFee(group.equipmentRentalFee, originalCourseCount, updatedCourses.length),
           }

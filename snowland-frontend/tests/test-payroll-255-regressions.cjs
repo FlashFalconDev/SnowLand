@@ -19,7 +19,8 @@ const base = '/payroll-statements/'
 const batch = base + 'batch-calculate/'
 const candidatesPath = base + 'batch-candidates/'
 const legacyPreview = process.env.SNOWLAND_255_SOURCE_SHA?.startsWith('df471631')
-const previewData = (list, unfinished = [], locked_coach_ids = []) => ({ list, unfinished, locked_coach_ids })
+const previewData = (list, unfinished = [], locked_coach_ids = [], paid_coach_ids = []) =>
+  ({ list, unfinished, locked_coach_ids, paid_coach_ids })
 const period = { period_start: '2032-04-01', period_end: '2032-04-30' }
 const campus = { id: 21, name: '合成校區', is_active: true }
 const coachA = { id: 101, name: '合成教練甲', campus_ids: [21] }
@@ -66,7 +67,7 @@ const statement = (id, coach, status = 'draft', more = {}) => ({
   assistance_pay: 0, supervisor_allowance: 0, lines: [], ...more,
 })
 
-function harness({ actor = grant, statements = [], failBatch = false, coaches = [coachA, coachB, outside], candidates = [coachA, coachB], deferredBatch = false, candidateAdapter, useRealCandidates, unfinished = [], lockedCoachIds = [], campusScope = String(campus.id) } = {}) {
+function harness({ actor = grant, statements = [], failBatch = false, coaches = [coachA, coachB, outside], candidates = [coachA, coachB], deferredBatch = false, candidateAdapter, useRealCandidates, unfinished = [], lockedCoachIds = [], paidCoachIds = [], campusScope = String(campus.id) } = {}) {
   const calls = []
   const invalidates = []
   const errors = []
@@ -113,7 +114,7 @@ function harness({ actor = grant, statements = [], failBatch = false, coaches = 
       if (key[1] === 'payroll-coaches') data = coaches
       if (key[1] === 'payroll-batch-candidates') {
         if (useRealCandidates) return useRealCandidates(options)
-        data = legacyPreview ? candidates : previewData(candidates, unfinished, lockedCoachIds)
+        data = legacyPreview ? candidates : previewData(candidates, unfinished, lockedCoachIds, paidCoachIds)
       }
       return { data, isPending: false, isError: false, isLoading: false,
         refetch: () => calls.push({ method: 'GET', path: 'query-refetch', key: copy(key) }) }
@@ -124,7 +125,7 @@ function harness({ actor = grant, statements = [], failBatch = false, coaches = 
     get: async (url, options) => {
       calls.push({ method: 'GET', path: url, ...(options ? { options: copy(options) } : {}) })
       if (url === candidatesPath) return { data: candidateAdapter
-        ? await candidateAdapter(options.params) : previewData(candidates, unfinished, lockedCoachIds) }
+        ? await candidateAdapter(options.params) : previewData(candidates, unfinished, lockedCoachIds, paidCoachIds) }
       return { data: { list: statements } }
     },
     post: async (url, payload, options) => {
@@ -797,5 +798,115 @@ test('再複查 3｜全校區結果只在另區列未完課教練，不把名單
     const rows = nodes(result, n => n.type === 'li').map(propsText)
     assert.deepEqual(rows, [coachB.name + ' · 未標記完課 2 堂'])
     assert.deepEqual(writes(h).flatMap(call => call.payload.coach_ids), candidates.map(coach => coach.id))
+  }
+})
+
+test('259｜還原確認只列當次所選教練，取消與重複按確認不會再寫', async () => {
+  const archive = { coach_id: coachA.id, name: coachA.name, token: '00000000-0000-0000-0000-000000000259' }
+  for (const selected of [[coachA.id], [coachA.id, coachB.id], null]) {
+    const h = harness({ deferredBatch: true, candidateAdapter: () => ({
+      list: [coachA, coachB], locked_coach_ids: [], unfinished: [], restore_candidates: [archive],
+    }) })
+    if (selected) useCoachSelect(h.payroll(), selected)
+    else await beginReview(h, 'campus')
+    if (selected) await button(h.payroll(), '開始計算').props.onClick()
+    let dialog = confirmation(h.payroll())
+    assert.match(propsText(dialog), /1 位的草稿之前刪除過，確認後會還原並重新計算，原本的手動項目會一起回來/)
+    assert.ok(propsText(dialog).includes(coachA.name))
+    assert.ok(!propsText(dialog).includes(coachB.name))
+    button(dialog, '取消').props.onClick()
+    assert.deepEqual(writes(h), [])
+    await button(h.payroll(), '開始計算').props.onClick()
+    dialog = confirmation(h.payroll())
+    const confirm = button(dialog, '確認計算').props.onClick
+    const action = confirm()
+    await confirm()
+    await nextTurn()
+    assert.equal(writes(h).length, 1)
+    assert.deepEqual(writes(h)[0].payload.restore_confirmations, [{
+      coach_id: archive.coach_id, token: archive.token,
+    }])
+    const rows = (selected || [coachA.id, coachB.id]).map(coach_id => ({
+      coach_id, status: 'calculated', restored: coach_id === coachA.id,
+    }))
+    h.completeBatch(0, rows)
+    await action
+    assert.match(propsText(h.payroll()), /草稿已還原並重新計算/)
+  }
+})
+
+test('259｜分批只送該批確認，過期回應保留已完成結果並要求重開確認', async () => {
+  const coaches = reviewCoaches.slice(0, 11)
+  const archives = [coaches[0], coaches[6], coaches[10]].map(coach => ({
+    coach_id: coach.id, name: coach.name, token: String(coach.id),
+  }))
+  const h = harness({ coaches, deferredBatch: true, candidateAdapter: () => ({
+    list: coaches, locked_coach_ids: [], unfinished: [], restore_candidates: archives,
+  }) })
+  await beginReview(h, 'campus')
+  const action = approveIfShown(h)
+  await nextTurn()
+  assert.deepEqual(writes(h)[0].payload.restore_confirmations?.map(row => row.coach_id), [coaches[0].id])
+  h.completeBatch(0, coaches.slice(0, 5).map(coach => ({ coach_id: coach.id, status: 'calculated' })))
+  await nextTurn()
+  assert.deepEqual(writes(h)[1].payload.restore_confirmations?.map(row => row.coach_id), [coaches[6].id])
+  h.completeBatch(1, coaches.slice(5, 10).map(coach => ({
+    coach_id: coach.id, status: coach.id === coaches[6].id ? 'restore_confirmation_required' : 'calculated',
+  })))
+  await action
+  assert.equal(writes(h).length, 2)
+  assert.match(propsText(h.payroll()), /請重新確認還原名單/)
+  assert.match(propsText(h.payroll()), /已完成 10／11/)
+})
+
+test('259｜刪除草稿部分重疊時先提醒，再由行政確認開新單', async () => {
+  const h = harness({ deferredBatch: true, candidateAdapter: () => ({
+    list: [coachA, coachB], locked_coach_ids: [], unfinished: [],
+    overlapping_archived_draft_coach_ids: [coachA.id],
+  }) })
+  useCoachSelect(h.payroll(), [coachA.id])
+  await button(h.payroll(), '開始計算').props.onClick()
+  const dialog = confirmation(h.payroll())
+  assert.match(propsText(dialog), /這位教練有刪過的草稿/)
+  assert.match(propsText(dialog), /確認後會另外開新單/)
+  assert.deepEqual(writes(h), [])
+  const action = button(dialog, '確認計算').props.onClick()
+  await nextTurn()
+  assert.deepEqual(payloadCalls(h), [{ method: 'POST', path: batch,
+    payload: { mode: 'coaches', coach_ids: [coachA.id], campus: campus.id, ...period } }])
+  h.completeBatch(0, [{ coach_id: coachA.id, status: 'calculated' }])
+  await action
+})
+
+test('main 255｜單人所選校區與期間已發放時，確認框明確提示並送原鎖定流程', async () => {
+  const paid = harness({ candidates: [], lockedCoachIds: [coachB.id], paidCoachIds: [coachB.id],
+    statements: [statement(302, coachB, 'paid')], deferredBatch: true })
+  useCoachSelect(paid.payroll(), [coachB.id])
+  await button(paid.payroll(), '開始計算').props.onClick()
+  const prompt = confirmation(paid.payroll())
+  assert.match(propsText(prompt), /所選校區與期間的薪資單已發放，將略過/)
+  assert.doesNotMatch(propsText(prompt), /本期符合\s*0\s*位|開空白草稿/)
+  assert.ok(!propsText(prompt).includes(coachB.name))
+  assert.deepEqual(writes(paid), [])
+  const action = approveIfShown(paid)
+  await nextTurn()
+  paid.completeBatch(0, [{ coach_id: coachB.id, coach_name: coachB.name, statement_id: 302,
+    status: 'skipped_locked', statement_status: 'paid' }])
+  await action
+  assert.deepEqual(payloadCalls(paid), [{ method: 'POST', path: batch,
+    payload: { mode: 'coaches', coach_ids: [coachB.id], campus: campus.id, ...period } }])
+  assert.match(propsText(paid.payroll()), /已發放，略過/)
+
+  for (const [caseName, lockedCoachIds, otherPeriod] of [
+    ['未發放的鎖單', [coachB.id], false], ['別期的已發放單', [], true],
+  ]) {
+    const h = harness({ candidates: [], lockedCoachIds,
+      statements: otherPeriod ? [statement(302, coachB, 'paid', { period_start: '2032-03-01', period_end: '2032-03-31' })] : [] })
+    useCoachSelect(h.payroll(), [coachB.id])
+    await button(h.payroll(), '開始計算').props.onClick()
+    const text = propsText(confirmation(h.payroll()))
+    assert.doesNotMatch(text, /已發放/, caseName)
+    assert.equal(text.includes('仍要開空白草稿嗎'), otherPeriod, caseName)
+    assert.deepEqual(writes(h), [])
   }
 })

@@ -1,7 +1,7 @@
 import React, {useContext, useEffect, useMemo, useState} from 'react';
 import {useLocation} from 'react-router-dom';
 import {useSiteContent} from '../../hooks/useSiteContent';
-import {gtmPreviewPage, publicTrackingPage, siteTracking, trackingConfig} from '../../utils/siteTracking';
+import {gtmLivePage, gtmPreviewPage, publicTrackingPage, siteTracking, trackingConfig} from '../../utils/siteTracking';
 import SiteLink, {SiteBasePathContext} from './SiteLink';
 import {useSiteLocale} from '../../contexts/SiteLocale';
 
@@ -45,7 +45,8 @@ export default function SiteTracking() {
   }, [config, basePath, pendingPreview]);
   useEffect(() => () => siteTracking.disposePreview(), [basePath]);
   useEffect(() => { siteTracking.page(); }, [location.pathname, location.search, location.hash]);
-  const showPreferences = Boolean(preferenceConfig && (preferenceConfig.gtmPreview ? gtmPreviewPage(window.location, basePath) : publicTrackingPage(window.location.href, basePath, window.location.origin)));
+  const preferencePage = preferenceConfig?.live ? gtmLivePage : gtmPreviewPage;
+  const showPreferences = Boolean(preferenceConfig && (preferenceConfig.gtmPreview ? preferencePage(window.location, basePath) : publicTrackingPage(window.location.href, basePath, window.location.origin)));
   if (!showPreferences && !refreshNeeded) return null;
   const save = value => { if (siteTracking.save(value, {fingerprint: preferenceConfig.fingerprint, settingIdentity: preferenceConfig.settingIdentity, base: basePath, withdrawal})) {if (!preferenceConfig.gtmPreview) setChoice(value); setOpen(false);} };
   return <aside aria-label={t("隱私偏好")} className="fixed bottom-3 left-3 right-3 z-[80] text-sm text-slate-800 sm:left-auto sm:w-[420px]">

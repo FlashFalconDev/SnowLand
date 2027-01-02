@@ -179,6 +179,35 @@ class Payroll255ReviewCandidates(Payroll255Fixture, TestCase):
         self.assertFalse(PayrollStatement.all_objects.filter(coach=finished).exists())
         self.assertEqual(self.native(finished)['total_amount'], 2000)
 
+    def test_paid_preview_and_skip_apply_only_to_the_same_campus_and_period(self):
+        paid = self.statement(self.coach('qa-candidate-paid'), status='paid')
+        review = self.statement(self.coach('qa-candidate-review'), status='review')
+        other_period = self.statement(self.coach('qa-candidate-other-window'), status='paid', start=END)
+        other_campus = PayrollStatement.objects.create(
+            coach=self.coach('qa-candidate-other-campus', campus=self.other), campus=self.other,
+            period_start=START, period_end=END, status='paid',
+        )
+        foreign = PayrollStatement.objects.create(
+            coach=self.coach('qa-candidate-other-tenant', campus=self.foreign_campus), campus=self.foreign_campus,
+            period_start=START, period_end=END, status='paid',
+        )
+        originals = self.snapshot(paid, review, other_period, other_campus, foreign)
+
+        preview_path = PAYROLL + 'batch-candidates/'
+        result = self.api.get(preview_path, self.params())
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.data['data']['paid_coach_ids'], [paid.coach_id])
+        self.assertCountEqual(result.data['data']['locked_coach_ids'], (paid.coach_id, review.coach_id))
+        for campus in (self.other, self.foreign_campus):
+            self.assertIn(self.api.get(preview_path, self.params(campus=campus)).status_code, (403, 404))
+
+        response = self.batch_response('coaches', coach_ids=[paid.coach_id], **self.params())
+        row, = self.result_rows(response)
+        self.assertEqual((row['status'], row['statement_status'], row['statement_id']),
+                         ('skipped_locked', 'paid', paid.pk))
+        self.assertEqual(response.data['data']['statements'], [])
+        self.assertEqual(self.snapshot(paid, review, other_period, other_campus, foreign), originals)
+
     def test_preview_separates_unfinished_only_across_years_without_creating_drafts(self):
         start, end = date(2031, 12, 29), date(2032, 1, 3)
         dec, jan = date(2031, 12, 31), date(2032, 1, 1)

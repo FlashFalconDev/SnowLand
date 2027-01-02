@@ -1,5 +1,8 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),Module=require('node:module');
 const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,'package.json')),React=req('react'),ts=req('typescript'),{renderToStaticMarkup}=req('react-dom/server');
+const cmsHtml = require('./helpers/public-cms-html-harness.cjs');
+const contentCtx=vm.createContext({exports:{},require:()=>({})});
+vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/hooks/useSiteContent.js'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,contentCtx);
 function find(node,p){if(!node||typeof node!=='object')return null;if(p(node))return node;for(const child of React.Children.toArray(node.props?.children)){const found=find(child,p);if(found)return found;}return null;}
 function setup(name,language,overrides={}){
  const state=[],navigate=[];let index=0;
@@ -7,14 +10,24 @@ function setup(name,language,overrides={}){
  const pricing={currency:'NT$',season_label:'QA原季名',columns:['full','half'],column_labels:{full:'全天',half:'半天'},plans:{regular:{period:'原期間',rows:[{label:'原價格級距',full:9000,half:5000}]},discount:{period:'優惠原期間',rows:[{label:'原價格級距',full:8000,half:4000}]}},fee_notes:['原自訂費用說明'],promotions:[],addons:[]};
  const details=[{external_id:'kamui',title:'原雪場',summary:'原介紹',metadata:{resort:{tabs:[{slug:'rental',title:'租借雪具',html:'<p>原CMS租借內容</p>'}],slopes:[],tags:[],description:'原介紹'}}}];
  const source=fs.readFileSync(path.join(root,`src/pages/site/${name}.jsx`),'utf8').replaceAll('import.meta.env.BASE_URL','"/"');
- const scope={exports:{},require(key){
+ const scope={exports:{},document:cmsHtml.document,require(key){
   if(key==='react')return hooks;
+  if(key.includes('guideArticleHtml'))return cmsHtml.guideArticleHtml;
   if(key.includes('contexts/SiteLocale'))return require('./helpers/site-locale-harness.cjs')(hooks,language);
   if(key.endsWith('ResortWeather'))return require('./helpers/regional-weather-harness.cjs')('ResortWeather',hooks,language);
-  if(key==='react-router-dom')return{useParams:()=>({resort:overrides.resort??'kamui',section:'price'}),useNavigate:()=> (...args)=>navigate.push(args),useLocation:()=>({state:overrides.locationState??null}),Link:p=>React.createElement('a',{href:p.to},p.children)};
+  if(/PublicPricePreview/.test(key))return require('./helpers/public-display-harness.cjs')(key.split('/').pop(),hooks,language);
+  if(key==='react-router-dom')return{useParams:()=>({resort:overrides.resort??'kamui',section:overrides.normal?undefined:'price'}),useNavigate:()=> (...args)=>navigate.push(args),useLocation:()=>({state:overrides.locationState??null}),Link:p=>React.createElement('a',{href:p.to},p.children)};
   if(key==='framer-motion')return{motion:new Proxy({},{get:(_,tag)=>({initial,whileInView,viewport,transition,...props})=>React.createElement(tag,props)})};
   if(key.includes('useSiteBasePath'))return{useSiteLink:to=>'/snowland'+to};
-  if(key.includes('useSiteContent'))return{siteContentToResort:item=>item,useSiteContent:kind=>({items:kind==='course.resort-pages'?(overrides.details??details):(overrides.resortItems??[{slug:'kamui',nameChinese:'原雪場',nameEnglish:'QA',route:'/course/kamui',slopes:[]}]),isLoading:!!overrides.loading,error:overrides.error??null}),useCoursePricing:()=>({pricing:overrides.noPricing?null:pricing,isLoading:!!overrides.pricingLoading,isStale:!!overrides.stale,error:overrides.pricingError??null})};
+  if(key.includes('useSiteContent'))return{
+   publishedResortDetail:contentCtx.exports.publishedResortDetail,
+   siteContentToResort:item=>item,
+   useSiteContent:kind=>({
+    items:kind==='course.resort-pages'?(overrides.details??details).map(item=>({status:'active',...item})):(overrides.resortItems??[{slug:'kamui',nameChinese:'原雪場',nameEnglish:'QA',route:'/course/kamui',slopes:[]}]),
+    isLoading:!!overrides.loading,error:overrides.error??null,
+   }),
+   useCoursePricing:()=>({pricing:overrides.noPricing||overrides.stale?null:pricing,isLoading:!!overrides.pricingLoading,isStale:!!overrides.stale,error:overrides.pricingError??null}),
+  };
   if(key.endsWith('SiteLink'))return p=>React.createElement('a',{href:'/snowland'+p.to},p.children);
   if(key.endsWith('SiteHeader'))return p=>React.createElement('header',{'data-dark-text':p.forceDarkText?'yes':'no','data-color-logo':p.forceLogoColor?'yes':'no'});
   if(/SiteFooter|HokkaidoMap/.test(key))return()=>null;
@@ -23,6 +36,47 @@ function setup(name,language,overrides={}){
  }};
  vm.runInNewContext(ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React,esModuleInterop:true}}).outputText,scope);
  return{render(){index=0;return scope.exports.default();},navigate};
+}
+for(const [language,resortName,message] of [
+ ['zh-Hant','留壽都','雪場介紹準備中。'],
+ ['en','Rusutsu','Resort introduction coming soon.'],
+ ['ja','ルスツ','スキー場紹介は準備中です。'],
+]){
+ const fixture={resort:'rusutsu',details:[],resortItems:[{slug:'rusutsu',nameChinese:'留壽都',nameEnglish:'Rusutsu'}]};
+ const getPage=overrides=>new (req('jsdom').JSDOM)(renderToStaticMarkup(setup('ResortCoursePage',language,{...fixture,...overrides}).render())).window.document;
+ const normal=getPage({normal:true});
+ assert.equal(normal.querySelector('main h1').textContent,resortName);
+ assert.equal(normal.querySelector('main [role=status]').textContent,message);
+ assert.ok(normal.querySelector('main a[href="/snowland/course/hokkaido"]'));
+ assert.ok(normal.querySelector('main a[href="/snowland/course/rusutsu/price"]'));
+ const price=getPage();
+ assert.equal(price.querySelector('main h1').textContent,resortName);
+ assert.ok(price.querySelector('main').textContent.includes('NT$9,000'));
+ assert.ok(price.querySelector('main a[href="/snowland/booking"]'));
+ const noPrice=getPage({noPricing:true});
+ assert.ok(noPrice.querySelector('main a[href="/snowland/booking"]'));
+ assert.equal(noPrice.querySelector('main a[href="/snowland/course/rusutsu/price"]'),null);
+ const unknown=getPage({resort:'no-such-resort'});
+ assert.ok(!unknown.querySelector('main').textContent.includes('no-such-resort'));
+ assert.equal(unknown.querySelector('main a[href="/snowland/booking"]'),null);
+ for(const error of [new Error('503'),new Error('network'),new Error('timeout')]){
+  const failed=getPage({error,normal:true});
+  assert.ok(failed.querySelector('main [role=alert]'));
+  assert.ok(!failed.querySelector('main').textContent.includes(message));
+ }
+}
+console.log('PASS resort direct entry: localized unlisted details, current price links, booking, and dedicated API errors');
+{
+ const resort = setup('ResortCoursePage', 'zh-Hant', { details: [{
+  external_id: 'kamui', title: 'QA 雪場', metadata: { resort: {
+   tabs: [{ slug: 'rental', title: 'QA 租借', html: cmsHtml.fixture }],
+  } },
+ }] })
+ const tab = find(resort.render(), node => node.type === 'button' && node.props.children?.[0] === 'QA 租借')
+ assert.ok(tab)
+ tab.props.onClick()
+ cmsHtml.assertPublicCmsHtml(renderToStaticMarkup(resort.render()), '.legacy-tab-content')
+ console.log('PASS resort CMS preserves public content and removes disallowed markup')
 }
 for(const name of ['ResortCoursePage','TomamuCoursePage'])for(const language of ['en','ja']){
  const app=setup(name,language),tree=app.render();let html=renderToStaticMarkup(tree);
@@ -39,6 +93,13 @@ for(const name of ['ResortCoursePage','TomamuCoursePage'])for(const language of 
   assert.ok(html.includes('data-dark-text="yes"')&&html.includes('data-color-logo="yes"'),'Direct white pricing page needs readable header');
   assert.ok(renderToStaticMarkup(setup(name,language,{locationState:{viaTabNav:true}}).render()).includes('data-dark-text="no"'),'Hero navigation retains original transparent-header behavior');
   const rental=find(tree,n=>n.type==='button'&&n.props.children?.[0]===(language==='en'?'Equipment rental':'レンタル用品'));assert.ok(rental);rental.props.onClick();assert.equal(app.navigate[0][0],'/snowland/course/kamui/rental');html=renderToStaticMarkup(app.render());assert.ok(html.includes('原CMS租借內容'));
+  const refreshing={normal:true};
+  const retained=setup(name,language,refreshing);
+  find(retained.render(),n=>n.type==='button'&&n.props.children?.[0]===(language==='en'?'Equipment rental':'レンタル用品')).props.onClick();
+  refreshing.loading=true;
+  const whileLoading=renderToStaticMarkup(retained.render());
+  assert.ok(whileLoading.includes('原CMS租借內容'),'A loaded resort and its active tab stay visible during locale refresh');
+  assert.ok(!whileLoading.includes(language==='en'?'Loading resort information':'スキー場情報を読み込み中'));
   assert.ok(renderToStaticMarkup(setup(name,language,{details:[],loading:true}).render()).includes(language==='en'?'Loading resort information':'スキー場情報を読み込み中'));
   for(const cmsHtml of ['', '<p>QA原托兒服務內容</p>']){
    const app2=setup(name,language,{details:[{external_id:'kamui',title:'原雪場',metadata:{resort:{tabs:[{slug:'nursery',title:'雪場托兒',html:cmsHtml}]}}}]});

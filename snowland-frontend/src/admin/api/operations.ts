@@ -138,6 +138,7 @@ export interface StaffBookingLink {
   token: string
   is_active: boolean; is_available: boolean; created_by_name: string
   can_edit: boolean; cart_snapshot: CartItem[]; snapshot_version: number
+  has_lesson_fee_snapshot?: boolean
   capacity_holds: {
     id: number; template_name: string; resort_name: string; date: string
     start_time: string; end_time: string; expires_at: string
@@ -148,6 +149,7 @@ export interface StaffBookingGroupPrice {
   lessons: number
   course_fee: number | null
   coach_fee: number | null
+  lesson_coach_fees?: { date: string; start?: string; amount: number }[]
   language_fee: number | null
   equipment_fee: number | null
   subtotal: number | null
@@ -316,7 +318,7 @@ export const fetchEvaluations = async (params: Partial<EvaluationDateFilters> & 
 export const fetchCoachEvaluations = () => list<Evaluation>('/coach/evaluations/')
 export async function fetchStaffBookingLinks() {
   const { data } = await adminApi.get('/staff-booking-links/') as unknown as DetailResponse<{
-    list: StaffBookingLink[]; can_create_hold: boolean; can_release_hold: boolean
+    list: StaffBookingLink[]; can_create_hold: boolean; can_release_hold: boolean; can_adjust_lesson_fee?: boolean
   }>
   return data
 }
@@ -411,12 +413,16 @@ export async function calculatePayroll(data: PayrollPeriod & { coach: number; al
 }
 
 type PayrollPeriod = { campus: number; period_start: string; period_end: string }
+type PayrollRestoreConfirmation = { coach_id: number; token: string }
+export type PayrollRestoreCandidate = PayrollRestoreConfirmation & { name: string }
 export type PayrollBatchInput =
-  | (PayrollPeriod & { mode: 'coaches'; coach_ids: number[] })
+  | (PayrollPeriod & { mode: 'coaches'; coach_ids: number[]; restore_confirmations?: PayrollRestoreConfirmation[] })
   | { mode: 'drafts'; campus: number; statement_ids: number[] }
 
 export interface PayrollBatchResult {
   status: 'calculated' | 'skipped_locked' | 'missing_rule' | 'not_accessible' | 'no_work' | 'failed'
+    | 'restore_confirmation_required' | 'archive_blocked'
+  restored?: boolean
   statement_id?: number | null
   statement_status?: string
   coach_id?: number
@@ -431,7 +437,15 @@ export type PayrollUnfinishedCoach = { id: number; name: string; count: number }
 
 export async function fetchPayrollCandidates(period: PayrollPeriod) {
   const response = await adminApi.get('/payroll-statements/batch-candidates/', { params: period }) as unknown as
-    DetailResponse<{ list: { id: number; name: string }[]; locked_coach_ids: number[]; unfinished: PayrollUnfinishedCoach[] }>
+    DetailResponse<{
+      list: { id: number; name: string }[]
+      locked_coach_ids: number[]
+      paid_coach_ids?: number[]
+      restore_candidates?: PayrollRestoreCandidate[]
+      blocked_archive_coach_ids?: number[]
+      overlapping_archived_draft_coach_ids?: number[]
+      unfinished: PayrollUnfinishedCoach[]
+    }>
   return response.data
 }
 
@@ -467,8 +481,21 @@ export async function payrollReviewAction(id: number, action: 'publish' | 'withd
   return (response as unknown as DetailResponse<PayrollStatement>).data
 }
 
-export async function createStaffBookingLink(data: { campus: number; title: string; expires_at: string; cart_snapshot: CartItem[]; hold_capacity?: boolean }) {
+type NewStaffBookingLink = {
+  campus: number; title: string; expires_at: string; cart_snapshot: CartItem[]; hold_capacity?: boolean
+  expected_quote?: { subtotal: number; total: number }
+}
+
+export async function previewNewStaffBookingLink(data: NewStaffBookingLink): Promise<StaffBookingPricePreview> {
+  return await adminApi.post('/staff-booking-links/preview-new/', data) as unknown as StaffBookingPricePreview
+}
+
+export async function createStaffBookingLink(data: NewStaffBookingLink) {
   return await adminApi.post('/staff-booking-links/', data) as unknown as StaffBookingLink
+}
+
+export async function deactivateStaffBookingLink(id: number) {
+  return await adminApi.patch(`/staff-booking-links/${id}/`, { is_active: false }) as unknown as StaffBookingLink
 }
 
 export async function releaseStaffBookingLinkHold(id: number) {

@@ -1,17 +1,37 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),Module=require('node:module'),vm=require('node:vm'),crypto=require('node:crypto')
 const root=path.resolve(__dirname,'../..'),front=path.join(root,'snowland-frontend'),req=Module.createRequire(path.join(front,'package.json')),React=req('react'),ts=req('typescript')
 const original=JSON.parse(fs.readFileSync(path.join(root,'snowland/Client/fixtures/site_content_defaults.json'),'utf8')).find(r=>r.location_key==='about.join-us').metadata.page
-function render(source,page,recruitmentEnabled=false){
+const imageCtx=vm.createContext({exports:{},require:()=>React})
+const compilerOptions={jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}
+vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(front,'src/components/site/SiteImage.jsx'),'utf8'),{compilerOptions}).outputText,imageCtx)
+function render(source,page,recruitmentEnabled=false,locale='zh-Hant'){
  const motion=tag=>({initial,animate,variants,transition,whileInView,viewport,...props})=>React.createElement(tag,props)
- const ctx=vm.createContext({exports:{},require:name=>name==='react'?React:name.includes('contexts/SiteLocale')?require('./helpers/site-locale-harness.cjs')(React,'zh-Hant'):name==='framer-motion'?{motion:new Proxy({},{get:(_t,tag)=>motion(tag)}),useReducedMotion:()=>true,useScroll:()=>({}),useTransform(){}}:name.includes('useSiteContent')?{}:name.endsWith('SiteLink')?{__esModule:true,default:({to,...props})=>React.createElement('a',{...props,href:to})}:{__esModule:true,default:()=>null}})
- vm.runInContext(ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}}).outputText+'\nexports.Layout=LegacyContentLayout;',ctx)
+ const ctx=vm.createContext({exports:{},require:name=>name==='react'?React:name.includes('contexts/SiteLocale')?require('./helpers/site-locale-harness.cjs')(React,locale):name==='framer-motion'?{motion:new Proxy({},{get:(_t,tag)=>motion(tag)}),useReducedMotion:()=>true,useScroll:()=>({}),useTransform(){}}:name.includes('useSiteContent')?{}:name.endsWith('SiteImage')?imageCtx.exports:name.endsWith('SiteLink')?{__esModule:true,default:({to,...props})=>React.createElement('a',{...props,href:to})}:{__esModule:true,default:()=>null}})
+ vm.runInContext(ts.transpileModule(source,{compilerOptions}).outputText+'\nexports.Layout=LegacyContentLayout;',ctx)
  return req('react-dom/server').renderToStaticMarkup(React.createElement(ctx.exports.Layout,{pageKey:'join-us',page,guidesArticles:[],recruitmentEnabled}))
 }
 const source=fs.readFileSync(path.join(front,'src/pages/site/LegacyContentPage.jsx'),'utf8'),file=path.join(root,'snowland/Client/fixtures/join_page_defaults.json')
 const schema=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{sections:[{fields:[{key:'join_001',kind:'text',value:'原稿'}]}]}
 const values=Object.fromEntries(schema.sections.flatMap(s=>s.fields.map(f=>[f.key,f.value]))),page={...original,layout:{version:1,page_key:'join-us',values}}
+// Reproduce a published legacy CMS layout with missing and empty step fields.
+const partialValues={...values,join_001:'CMS Step One',join_004:'  ',join_008:'CMS contact'}
+delete partialValues.join_002
+delete partialValues.join_005
+const partialHtml=render(source,{...page,layout:{...page.layout,values:partialValues}})
+for(const key of ['join_002','join_004','join_005']) assert.ok(partialHtml.includes(values[key]),`missing ${key} should keep the approved original step text`)
+assert.ok(partialHtml.includes('CMS Step One')&&partialHtml.includes('CMS contact'))
+for(const [locale,text] of [['en','Submit your application'],['ja','応募フォームを送信']]){
+ const localized=render(source,{...page,layout:{...page.layout,values:partialValues}},false,locale)
+ assert.ok(localized.includes(text))
+ assert.ok(localized.includes('CMS Step One')&&localized.includes('CMS contact'))
+}
 const html=render(source,page),hash=crypto.createHash('sha256').update(html).digest('hex')
 if(process.argv.includes('--baseline')){console.log(hash);process.exit(0)}
+const backgroundFallback=render(source,{...page,layout:{...page.layout,values:{...values,join_050:'',join_086:''}}})
+assert.equal((backgroundFallback.match(/aria-hidden="true" class="h-full w-full bg-\[#17384f\]"/g)??[]).length,2)
+assert.ok(!backgroundFallback.includes('照片準備中'))
+const galleryFallback=render(source,{...page,layout:{...page.layout,values:{...values,join_063:''}}})
+assert.ok(galleryFallback.includes('照片準備中'))
 const text=schema.sections.flatMap(s=>s.fields).find(f=>f.kind==='text')
 assert.ok(render(source,{...page,layout:{...page.layout,values:{...values,[text.key]:'QA招募原稿同步'}}}).includes('QA招募原稿同步'),'招募原稿不可繼續寫死，後台修改必須進入原頁')
 // Deliberate fixes: CTA, carousel hit areas, and previously hidden mobile copy.

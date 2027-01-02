@@ -92,9 +92,52 @@ def _order_totals(group):
     return totals
 
 
+def _verified_lesson_fee_amendment(amendment, source):
+    from booking.lesson_coach_fees import SNAPSHOT_KEY
+
+    before = {row['id']: row for row in amendment.before_snapshot.get('reservations', [])}
+    after = {row['id']: row for row in amendment.revision.snapshot.get('reservations', [])}
+    if before.keys() != after.keys() or source.pk not in before:
+        return False
+    if any(before[pk] != after[pk] for pk in before if pk != source.pk):
+        return False
+    old, new = before[source.pk], after[source.pk]
+    group_fee_fields = {'coach_fee', 'payable', 'bookings'}
+    if any(old.get(key) != new.get(key) for key in (old.keys() | new.keys()) - group_fee_fields):
+        return False
+    old_lessons = {row['id']: row for row in old.get('bookings', [])}
+    new_lessons = {row['id']: row for row in new.get('bookings', [])}
+    if not old_lessons or old_lessons.keys() != new_lessons.keys():
+        return False
+    changed = False
+    previous_total = new_total = 0
+    for pk, previous in old_lessons.items():
+        current = new_lessons[pk]
+        if any(previous.get(key) != current.get(key)
+               for key in (previous.keys() | current.keys()) - {'fee_snapshot'}):
+            return False
+        old_fee, new_fee = previous['fee_snapshot'], current['fee_snapshot']
+        if not all(isinstance(fee, dict) and type(fee.get('coach')) is int
+                   and fee['coach'] >= 0 and fee.get('coach_fee_known') is not False
+                   for fee in (old_fee, new_fee)):
+            return False
+        if old_fee != new_fee:
+            decision = new_fee.get(SNAPSHOT_KEY)
+            if not isinstance(decision, dict) or decision.get('source') != 'amendment':
+                return False
+            if any(old_fee.get(key) != new_fee.get(key) for key in
+                   (old_fee.keys() | new_fee.keys()) - {'coach', 'coach_fee_known', SNAPSHOT_KEY}):
+                return False
+            changed = True
+        previous_total += old_fee['coach']
+        new_total += new_fee['coach']
+    return (changed and previous_total == old['coach_fee'] and new_total == new['coach_fee']
+            and new_total - previous_total == new['payable'] - old['payable'] == amendment.difference_amount)
+
+
 def _has_unverified_amendments(group, source):
     # A completed source-reviewed addition is an order-level charge. Its
-    # original amendment stays intact; exact_split_prices still has to prove
+    # original amendment stays intact; plan_split_finances still has to prove
     # the full current charge can be partitioned without repricing.
     reviewed = LessonMemberOrigin.objects.filter(
         revision__group=group, revision__is_deleted=False,
@@ -103,11 +146,17 @@ def _has_unverified_amendments(group, source):
         original_member__is_deleted=False, original_member__is_active=True,
     )
     for amendment in OrderAmendment.all_objects.filter(group=group).select_related('revision'):
-        if (amendment.is_deleted or amendment.revision.is_deleted or amendment.difference_amount < 0
+        if (amendment.is_deleted or amendment.revision.is_deleted
                 or amendment.status not in ('included_in_order', 'no_difference', 'settled')):
             return True
         if neutral_coverage_amendment(amendment):
             continue
+        if amendment.before_snapshot.get('lesson_coach_fee_adjustment') is True:
+            if not _verified_lesson_fee_amendment(amendment, source):
+                return True
+            continue
+        if amendment.difference_amount < 0:
+            return True
         added = set(reviewed.filter(revision=amendment.revision).values_list('booking_id', flat=True))
         if not added or amendment.is_resort_negotiated or amendment.before_snapshot.get('original_coach_fee_backfills'):
             return True
@@ -220,8 +269,8 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, allocation,
     if new_id != old_id and sibling_bookings.exclude(pk__in=current_origins().filter(revision__group=group).values('booking_id')).exists():
         blockers['sibling_source_required'] = '同日另有課程且缺少可核實來源'
 
-    from .order_amendments import _assistance_fee_included, _was_imported
-    imported = _was_imported(group)
+    from .order_amendments import _amendment_import_flags, _assistance_fee_included
+    imported, _ = _amendment_import_flags(group)
     bundled = all(row.fee_snapshot is None or isinstance(row.fee_snapshot, dict) for row in bookings) and (
         _assistance_fee_included(source, bookings, imported)
     )
@@ -522,6 +571,7 @@ def confirm_group_split(*, tenant, user, order_id, token, campus_ids=None):
     changed = preview['moved']['coach_id'] != old_id
     new_values = dict(
         group=group, resort=source.resort, language=source.language, number_of_people=source.number_of_people,
+        billing_resort_id=source.billing_resort_id, billing_resort_fixed=source.billing_resort_fixed,
         course_template=moved_template, course_type=moved_template.course_type,
         max_ability_level=source.max_ability_level, ability_level_counts=source.ability_level_counts,
         preferred_coach=new_coach, is_preferred_coach=source.is_preferred_coach,
