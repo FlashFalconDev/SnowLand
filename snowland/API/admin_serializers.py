@@ -11,7 +11,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from django.utils.functional import cached_property
-from datetime import timedelta
+from datetime import date, timedelta
 from copy import deepcopy
 import logging
 from uuid import uuid4
@@ -1722,6 +1722,7 @@ class DiscountCodeAdminSerializer(serializers.ModelSerializer):
             'is_auto_apply', 'new_customer_only',
             'usage_limit', 'used_count',
             'start_at', 'end_at',
+            'lesson_date_ranges',
             'is_active',
             'created_at', 'updated_at',
         ]
@@ -1732,6 +1733,22 @@ class DiscountCodeAdminSerializer(serializers.ModelSerializer):
         if not value:
             raise serializers.ValidationError('折扣碼不可空白')
         return value
+
+    def validate_lesson_date_ranges(self, value):
+        if not isinstance(value, list):
+            raise serializers.ValidationError('請提供上課日期區間清單')
+        for index, row in enumerate(value, start=1):
+            try:
+                if not isinstance(row, dict) or set(row) != {'start', 'end'}:
+                    raise ValueError
+                start, end = date.fromisoformat(row['start']), date.fromisoformat(row['end'])
+                if row['start'] != start.isoformat() or row['end'] != end.isoformat():
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise serializers.ValidationError(f'第 {index} 段請填寫有效的起訖日期（YYYY-MM-DD）')
+            if end < start:
+                raise serializers.ValidationError(f'第 {index} 段結束日期不能早於開始日期')
+        return sorted(value, key=lambda row: (row['start'], row['end']))
 
     def validate(self, attrs):
         discount_type = attrs.get('discount_type') or getattr(self.instance, 'discount_type', None)

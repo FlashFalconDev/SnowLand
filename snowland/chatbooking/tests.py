@@ -16,7 +16,7 @@ from django.utils import timezone
 
 from Client.models import Client, SiteContent
 from Coach.models import Coach, CoachCourseLevel, CoachResort
-from Coursekit.models import CourseCategory, CoursePricing, CourseSession, CourseTemplate, CourseType
+from Coursekit.models import CourseCategory, CoursePricing, CourseSession, CourseTemplate, CourseType, DiscountCode
 from Resorts.models import Campus, Resorts
 from booking.models import Booking, Payment, Reservation, ReservationGroup
 
@@ -1929,6 +1929,27 @@ class ChatBookingOrderIntegrationTests(TestCase):
             expected_quote_hash=draft.quote_hash,
             input_data={"confirmed": True},
         )
+
+    def test_chat_quote_and_confirmation_recheck_lesson_date_discount(self):
+        rule = DiscountCode.objects.create(
+            client=self.tenant, code='CHAT-DATES', discount_value=100,
+            lesson_date_ranges=[{'start': self.course_date, 'end': self.course_date}],
+        )
+        self.complete_values['discount_code'] = rule.code
+        session = self.create_complete_chat_session()
+        draft = make_quote(session)
+        day_after = (timezone.localdate() + timedelta(days=31)).isoformat()
+        rule.lesson_date_ranges = [{'start': day_after, 'end': day_after}]
+        rule.save(update_fields=['lesson_date_ranges'])
+        rejected = confirm_quoted_session(
+            session, self.member, idempotency_key='discount-edited-after-quote',
+            expected_state_version=session.state_version, expected_quote_hash=draft.quote_hash,
+        )
+        self.assertFalse(rejected.ok)
+        self.assertIn(day_after, rejected.error)
+        self.assertFalse(ReservationGroup.objects.exists())
+        with self.assertRaisesRegex(ValueError, '分開下單'):
+            make_quote(session)
 
     def test_chat_confirmation_rechecks_specified_coach_after_quote(self):
         Client.objects.create(name="Other School", internal_code="other-school", is_active=True)

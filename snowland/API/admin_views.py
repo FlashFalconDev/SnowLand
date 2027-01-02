@@ -2370,8 +2370,8 @@ class OrderAdminViewSet(ModelViewSet):
     def amendment_quote(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication
         from .order_amendments import (
-            AmendmentQuoteInput, amendment_closure_warnings, has_lesson_fee_input, quote_order_amendment,
-            require_amendment_fee_permissions,
+            AmendmentQuoteInput, amendment_closure_warnings, amendment_discount_date_warnings,
+            has_lesson_fee_input, quote_order_amendment, require_amendment_fee_permissions,
         )
         SessionAuthentication().enforce_csrf(request)
         require_amendment_fee_permissions(request, request.data)
@@ -2393,6 +2393,7 @@ class OrderAdminViewSet(ModelViewSet):
         ]
         log_blocked_coaches(phase='preview', actor_id=request.user.pk, order_id=group.pk, blocked=blocked)
         result['closure_warnings'] = amendment_closure_warnings(group, result['items'])
+        result['discount_date_warnings'] = amendment_discount_date_warnings(group, result['items'])
         from .fee_backfill_mask import can_view_fee_backfill, mask_quote
         if not can_view_fee_backfill(request.user, request.tenant):
             mask_quote(result, group)
@@ -2678,6 +2679,16 @@ class OrderAdminViewSet(ModelViewSet):
                 except ValueError:
                     pass
             qs = qs.filter(search_q)
+
+        discount_code = (params.get('discount_code') or '').strip()
+        if discount_code and self.action == 'list' and not self._is_campus_order_viewer():
+            discounted = Reservation.objects.live().filter(group_id=OuterRef('pk')).filter(
+                Q(discount_code__iexact=discount_code)
+                | Q(discount_code__istartswith=f'{discount_code}, ')
+                | Q(discount_code__iendswith=f', {discount_code}')
+                | Q(discount_code__icontains=f', {discount_code}, ')
+            )
+            qs = qs.filter(Exists(discounted))
 
         status_filter = (params.get('status') or '').strip()
         if status_filter and not self._is_campus_order_viewer():
@@ -3695,7 +3706,7 @@ class OrderAdminViewSet(ModelViewSet):
             )
         return Response({'code': 200, 'msg': '已鎖定自動重排' if locked else '已解除自動重排鎖定'})
 
-    BULK_FILTER_KEYS = ('search', 'status', 'payment_status', 'manual_non_designated', 'include_test',
+    BULK_FILTER_KEYS = ('search', 'status', 'payment_status', 'discount_code', 'manual_non_designated', 'include_test',
                         'date_basis', 'start', 'end', 'unassigned_coach')
 
     def _filtered_order_scope(self, filters):
