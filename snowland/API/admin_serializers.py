@@ -2754,14 +2754,14 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
     order_extra_days = serializers.SerializerMethodField()
 
     def get_order_extra_days(self, obj):
-        from booking.insurance_cutoff import insurance_course_dates
         from booking.insurance_extra_days import extra_days_by_order, order_class_dates, record_extra_days
+        from booking.lesson_member_origins import evidence_dates
 
         order_id = obj.reservation.group_id
         class_dates = order_class_dates([order_id])
         return record_extra_days(
             extra_days_by_order([order_id], class_dates).get(order_id, []),
-            insurance_course_dates(obj.reservation), class_dates.get(order_id),
+            evidence_dates(obj), class_dates.get(order_id),
         )
 
     def get_insurance_data(self, obj):
