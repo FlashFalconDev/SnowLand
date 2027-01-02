@@ -131,6 +131,8 @@ export interface BookingState {
 
 // 單堂課程
 export interface Course {
+  coachFee?: number
+  coachFeeOverride?: { mode: 'charge' | 'waive'; reason: string }
   segmentId?: string
   date: string
   courseTypeId: number

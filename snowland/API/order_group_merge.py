@@ -316,6 +316,12 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
         if not source_bookings:
             raise MergeBlocked('來源課程沒有可移動的堂次')
         target_bookings = list(target.bookings.live().order_by('date', 'start_time'))
+        from booking.lesson_coach_fees import imported_order, recorded_lesson_fees, snapshot_has_decision
+        if any(snapshot_has_decision(row.fee_snapshot) for row in source_bookings + target_bookings):
+            imported = imported_order(group)
+            if not (recorded_lesson_fees(source, source_bookings, imported=imported)
+                    and recorded_lesson_fees(target, target_bookings, imported=imported)):
+                raise MergeBlocked('缺少可核對的原堂指定費或課程費，請先核對原單')
         # 每堂各自帶著自己的模板：先回填空白的，才不會併進去後被誤套目標模板。
         for row, owner in [(b, source) for b in source_bookings] + [(b, target) for b in target_bookings]:
             if row.course_template_id is None and owner.course_template_id:

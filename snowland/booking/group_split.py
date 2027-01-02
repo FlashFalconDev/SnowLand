@@ -78,6 +78,8 @@ def _allocation_inputs(data, ids, unknown):
 
 def plan_split_finances(reservation, retained, moved, data, *, imported=False, bundled_equipment=False):
     """Partition the already charged fees. A historical coach-fee shift does not reprice payroll."""
+    from .lesson_coach_fees import recorded_lesson_fees, snapshot_has_decision
+
     bookings = sorted(retained + moved, key=lambda row: (row.date, row.start_time, row.pk))
     ids = {row.pk for row in bookings}
     snapshots = {row.pk: row.fee_snapshot for row in bookings}
@@ -126,6 +128,11 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
     }
     blockers = {}
     result = SplitFinances(requirements, blockers, allocation)
+    if any(snapshot_has_decision(row.fee_snapshot) for row in bookings) and recorded_lesson_fees(
+        reservation, bookings, imported=imported,
+    ) is None:
+        blockers['fee_source_required'] = '缺少可核對的原堂指定費或課程費，請先核對原單'
+        return result
     if reservation.language_fee:
         blockers['language_fee_source_required'] = '語言費缺少逐堂歸屬，請在訂單明細的修改課程／人數與差額核對原單。'
     if reservation.discount_amount or reservation.discount_code or reservation.discount_name:

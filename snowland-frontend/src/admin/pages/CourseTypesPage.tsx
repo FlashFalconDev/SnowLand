@@ -3,7 +3,7 @@ import { currentClientCode, campusScopeKey } from '@/utils/tenant'
  * 課程類型管理（接 API）
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus, Edit, Trash2, Clock, Users, Calendar, Loader2, AlertCircle, X, MapPin } from 'lucide-react'
 import {
   fetchCourseCategories, type CourseCategory, type CourseTemplate,
@@ -12,6 +12,7 @@ import {
   createTemplate, updateTemplate, deleteTemplate,
   createSession, updateSession, deleteSession,
   fetchCourseTemplateEditorOptions, type CourseTemplateEditorOptions,
+  fetchLessonCoachFeeDefault, saveLessonCoachFeeDefault,
 } from '../api/courses'
 import { fetchAdminMe } from '../api/auth'
 import { hasAdminPermission } from '../permissions'
@@ -896,6 +897,31 @@ export default function CourseTypesPage() {
   )
 }
 
+function LessonCoachFeeDefault({ templateId }: {templateId: number}) {
+  const qc = useQueryClient()
+  const clientCode = currentClientCode()
+  const key = ['template-lesson-coach-fee', clientCode, campusScopeKey(clientCode), templateId]
+  const policy = useQuery({queryKey: key, queryFn: () => fetchLessonCoachFeeDefault(templateId)})
+  const save = useMutation({
+    mutationFn: (mode: 'inherit' | 'waive') => saveLessonCoachFeeDefault(templateId, mode),
+    onSuccess: saved => qc.setQueryData(key, saved),
+  })
+  if (!policy.data?.enabled) return null
+  return <fieldset className="space-y-2 rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-600">
+    <legend className="px-1 font-semibold">新訂單指定費預設</legend>
+    <label className="block">收費方式
+      <select className="ml-2 rounded border border-gray-300 px-2 py-1 dark:bg-gray-700"
+        value={policy.data.mode} disabled={save.isPending}
+        onChange={event => save.mutate(event.target.value === 'waive' ? 'waive' : 'inherit')}>
+        <option value="inherit">沿用收費規則</option>
+        <option value="waive">免收（含點名）</option>
+      </select>
+    </label>
+    <p>變更會即時儲存，適用後續新報價。排課資格仍依此模板檢查。</p>
+    {save.isError && <p role="alert">指定費預設未儲存，請重新選擇。</p>}
+  </fieldset>
+}
+
 // ===== 課程模板編輯 Drawer（含多選雪場 + 日期）=====
 function TemplateEditDrawer({ template, allResorts, allCoaches, companyWideScope, sharedClassAvailable, canManagePayrollHours, onClose, onSave }: {
   template: CourseTemplate | null
@@ -1034,6 +1060,7 @@ function TemplateEditDrawer({ template, allResorts, allCoaches, companyWideScope
                   <p className="mt-1 text-xs text-gray-500">每堂課最多人數</p>
                 </div>
               </div>
+              {template && <LessonCoachFeeDefault templateId={template.id}/>}
               <label className="block rounded-lg border border-gray-200 bg-gray-50 p-3 text-sm font-medium text-gray-800 dark:border-gray-600 dark:bg-gray-700/30 dark:text-gray-100">每堂計薪時數（小時）
                 <input aria-label="每堂計薪時數（小時）" type="number" min="0" max="24" step="0.01" value={payrollHours} disabled={!canManagePayrollHours} onChange={e => setPayrollHours(e.target.value)} placeholder="留空＝依上課時段計算" aria-invalid={payrollHoursInvalid} className="mt-2 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 disabled:opacity-60 dark:border-gray-600 dark:bg-gray-800 dark:text-white" />
                 <span className={`mt-2 block text-xs font-normal ${payrollHoursInvalid ? 'text-red-600 dark:text-red-300' : 'text-gray-500 dark:text-gray-400'}`}>{payrollHoursInvalid ? '請填0～24小時，最多兩位小數；也可留空。' : !canManagePayrollHours ? '需要薪資管理權限才能修改。' : payrollHours === '0' || Number(payrollHours) === 0 && payrollHours !== '' ? '填0代表不計課程時薪；指定費等其他項目仍依各自規則計算。' : '例如排課09:00～15:00共6小時，但計薪5小時，就填5。半天可填3，留空沿用實際時段；不改客人價格或排課時間。'}</span>

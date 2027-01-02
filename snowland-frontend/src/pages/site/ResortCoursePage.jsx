@@ -5,8 +5,11 @@ import SiteLink from '../../components/site/SiteLink';
 import HokkaidoMap from '../../components/site/HokkaidoMap';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import ResortWeather from '../../components/site/ResortWeather';
+import { PublicCurrencyNotice, PublicCurrencySelect, usePublicPricePreview } from '../../components/site/PublicPricePreview';
 import { useSiteLink } from '../../hooks/useSiteBasePath';
-import { siteContentToResort, useCoursePricing, useSiteContent } from '../../hooks/useSiteContent';
+import { publishedResortDetail, siteContentToResort, useCoursePricing, useSiteContent } from '../../hooks/useSiteContent';
+import { prepareGuideArticleHtml } from '../../utils/guideArticleHtml';
 
 const slopeColors = {
   初級: "bg-[#9cccf4]",
@@ -17,14 +20,15 @@ const slopeColors = {
 };
 
 function ResortCoursePage() {
-  const {t} = useSiteLocale();
+  const {locale, t} = useSiteLocale();
   const { resort, section } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
-  const { items: resortDetailItems, isLoading: detailLoading, error: detailError } = useSiteContent('course.resort-pages');
+  const resortDetails = useSiteContent('course.resort-pages');
+  const { items: resortDetailItems, isLoading: detailLoading, error: detailError } = resortDetails;
   const { items: resortItems, isLoading: resortsLoading } = useSiteContent('course.resorts');
   const { pricing, isStale: pricingStale, isLoading: pricingLoading, error: pricingError } = useCoursePricing(resort);
-  const resortDetailItem = resortDetailItems.find((item) => item.external_id === resort);
+  const resortDetailItem = detailError ? null : publishedResortDetail(resortDetailItems, resort);
   const storedResortInfo = resortDetailItem?.metadata?.resort;
   const resortInfo = storedResortInfo ? {
     ...storedResortInfo,
@@ -32,17 +36,25 @@ function ResortCoursePage() {
     heroImage: resortDetailItem.image_url || storedResortInfo.heroImage,
     tags: resortDetailItem.tags?.length ? resortDetailItem.tags : storedResortInfo.tags,
   } : null;
-  const skiResorts = resortItems.map(siteContentToResort);
-  const resortNavigation = skiResorts;
+  const skiResorts = resortItems.map(item => siteContentToResort(item, resortDetails));
+  const resortNavigation = skiResorts.filter(item => item.detailRoute);
   const resortMeta = useMemo(
     () => skiResorts.find((item) => item.slug === resort),
     [resort, skiResorts]
   );
+  const resortName = resortMeta && (
+    (locale === 'en' && resortMeta.nameEnglish) || t(resortMeta.nameChinese || resortMeta.nameEnglish || '雪場資訊')
+  );
+  const priceResortName = resortInfo ? resortMeta?.nameChinese : resortName;
+  const hasPublicPricing = Boolean(resortMeta && !pricingLoading && !pricingError &&
+    Object.values(pricing?.plans ?? {}).some(plan => plan?.rows?.some(row => row?.full != null || row?.half != null)));
+  const showPricesWithoutIntro = !resortInfo && section === 'price' && hasPublicPricing;
+  const detailPending = detailLoading || resortsLoading;
   const resortCount = resortNavigation.length;
   const resortIndex = resortNavigation.findIndex((item) => item.slug === resort);
   const activeResortIndex = resortIndex >= 0 ? resortIndex : 0;
-  const previousResort = resortCount ? resortNavigation[(activeResortIndex - 1 + resortCount) % resortCount] : null;
-  const nextResort = resortCount ? resortNavigation[(activeResortIndex + 1) % resortCount] : null;
+  const previousResort = resortCount > 1 ? resortNavigation[(activeResortIndex - 1 + resortCount) % resortCount] : null;
+  const nextResort = resortCount > 1 ? resortNavigation[(activeResortIndex + 1) % resortCount] : null;
   const [priceTab, setPriceTab] = useState("regular");
   const priceSwipeStartX = useRef(null);
   const heroSectionRef = useRef(null);
@@ -58,11 +70,8 @@ function ResortCoursePage() {
   const resortTabUrl = useSiteLink(`/course/${resort}`);
   const pricePlan = pricing?.plans?.[priceTab] ?? null;
   const showHalfDay = pricing?.columns?.includes('half') ?? false;
-  const formatPrice = (value) => {
-    if (value === null || value === undefined || value === '') return '—';
-    if (typeof value === 'number') return `${pricing?.currency ?? 'NT$'}${value.toLocaleString('en-US')}`;
-    return String(value);
-  };
+  const pricePreview = usePublicPricePreview(resort, pricingLoading || pricingError ? null : pricing, priceTab);
+  const { formatPrice } = pricePreview;
   const priceTableRows = (pricePlan?.rows ?? []).map((row) => ({
     label: row.label,
     full: formatPrice(row.full),
@@ -104,22 +113,17 @@ function ResortCoursePage() {
     [tabItems]
   );
   const [activeTabSlug, setActiveTabSlug] = useState("price");
+  const requestedTab = resortInfo && section && slugToLabel[section] ? section : null;
 
   useEffect(() => {
-    if (tabItems.length === 0) return;
-    if (!section) {
-      setActiveTabSlug("price");
-      return;
-    }
-    const matched = slugToLabel[section] ? section : "price";
-    setActiveTabSlug(matched);
-    if (slugToLabel[section] && tabSectionRef.current) {
+    setActiveTabSlug(requestedTab ?? "price");
+    if (requestedTab && tabSectionRef.current) {
       const timer = setTimeout(() => {
         tabSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }, 100);
       return () => clearTimeout(timer);
     }
-  }, [section, slugToLabel, tabItems]);
+  }, [resort, requestedTab]);
 
   useEffect(() => {
     let frameId = null;
@@ -178,28 +182,10 @@ function ResortCoursePage() {
     };
   }, [activeTabSlug]);
 
-  if (!resortInfo) {
-    return (
-      <div className="min-h-screen bg-[#f7f8fa] text-[#1f2937] flex flex-col">
-        <SiteHeader forceTransparent forceDarkText forceLogoColor />
-        <main className="flex-1 flex items-center justify-center px-6 pt-32 pb-24">
-          <p className={`text-sm ${detailError ? "text-red-600" : "text-[#64748b]"}`}>
-            {detailError
-              ? t("雪場資料暫時無法載入，請稍後再試。")
-              : detailLoading || resortsLoading
-                ? t("雪場資料載入中。")
-                : t("目前沒有已發布的雪場資料。")}
-          </p>
-        </main>
-        <SiteFooter />
-      </div>
-    );
-  }
-
-  const heroImage = resortInfo.heroImage || resortMeta?.imagePlaceholder;
+  const heroImage = resortInfo?.heroImage || resortMeta?.imagePlaceholder;
   const regionLabel = resortMeta?.region ? `${t('北海道')} | ${t(resortMeta.region)}` : t('北海道');
-  const tags = Array.isArray(resortInfo.tags) && resortInfo.tags.length > 0 ? resortInfo.tags : resortMeta?.tags ?? [];
-  const slopes = Array.isArray(resortInfo.slopes) ? resortInfo.slopes : [];
+  const tags = Array.isArray(resortInfo?.tags) && resortInfo.tags.length > 0 ? resortInfo.tags : resortMeta?.tags ?? [];
+  const slopes = Array.isArray(resortInfo?.slopes) ? resortInfo.slopes : [];
   const activeTabContent = tabsBySlug[activeTabSlug];
   const tabHeaderMeta = {
     "ski-slope": { eyebrow: "SLOPE MAP", title: "雪道介紹" },
@@ -209,27 +195,6 @@ function ResortCoursePage() {
     access: { eyebrow: "ACCESS", title: "交通" },
     nursery: { eyebrow: "NURSERY", title: "雪場托兒" },
   };
-  const extractFirstMatch = (html, regex) => {
-    if (!html) return null;
-    const match = html.match(regex);
-    return match ? match[1] : null;
-  };
-  const extractFirstImage = (html) =>
-    extractFirstMatch(html, /<img loading="lazy" decoding="async"[^>]+src=["']([^"']+)["']/i);
-  const extractAllMatches = (html, regex) => {
-    if (!html) return [];
-    const matches = [];
-    let match;
-    const re = new RegExp(regex.source, regex.flags.includes("g") ? regex.flags : `${regex.flags}g`);
-    while ((match = re.exec(html))) {
-      matches.push(match[1]);
-    }
-    return matches;
-  };
-  const extractFirstTable = (html) =>
-    extractFirstMatch(html, /(<table[\s\S]*?<\/table>)/i);
-  const extractFirstLink = (html) =>
-    extractFirstMatch(html, /<a[^>]+href=["']([^"']+)["']/i);
   const extractTextSnippet = (html, maxLength = 160) => {
     if (!html) return "";
     const text = html
@@ -251,7 +216,7 @@ function ResortCoursePage() {
       </div>
     ) : null;
   const renderTabBody = () => {
-    const legacyHtml = activeTabContent?.html ?? "";
+    const { html: legacyHtml } = prepareGuideArticleHtml(activeTabContent?.html, { legacyToc: true });
     if (activeTabContent?.presentation === 'cms' || ['rental', 'lift', 'access', 'nursery'].includes(activeTabSlug) || (activeTabSlug === 'ski-slope' && resort !== 'kamui')) {
       return (
         <div className="mx-auto max-w-4xl rounded-sm border border-[#e2e8f0] bg-white p-5 shadow-sm md:p-8">
@@ -271,9 +236,15 @@ function ResortCoursePage() {
         </div>
       );
     }
-    const firstImage = extractFirstImage(legacyHtml);
-    const firstTable = extractFirstTable(legacyHtml);
-    const firstLink = extractFirstLink(legacyHtml);
+    const template = legacyHtml ? document.createElement('template') : null;
+    if (template) template.innerHTML = legacyHtml;
+    const content = template?.content;
+    const images = Array.from(content?.querySelectorAll('img[loading="lazy"][decoding="async"][src]') ?? [],
+      image => image.getAttribute('src'));
+    const links = Array.from(content?.querySelectorAll('a[href]') ?? [], link => link.getAttribute('href'));
+    const [firstImage] = images;
+    const [firstLink] = links;
+    const firstTable = content?.querySelector('table')?.outerHTML;
     const snippet = extractTextSnippet(legacyHtml, 220);
     const sentenceHints = snippet
       ? snippet.split("。").map((item) => item.trim()).filter(Boolean)
@@ -983,8 +954,8 @@ function ResortCoursePage() {
 
       const fallbackTitle = resortMeta?.nameChinese || "雪場";
       const cardDescription = snippet || "xxxx";
-      const accommodationImages = extractAllMatches(legacyHtml, /<img loading="lazy" decoding="async"[^>]+src=["']([^"']+)["']/i);
-      const accommodationLinks = extractAllMatches(legacyHtml, /<a[^>]+href=["']([^"']+)["']/i);
+      const accommodationImages = images;
+      const accommodationLinks = links;
       const sentencePool = snippet
         ? snippet.split("。").map((item) => item.trim()).filter(Boolean)
         : [];
@@ -1033,7 +1004,7 @@ function ResortCoursePage() {
     }
 
     if (activeTabSlug === "access") {
-      const accessImages = extractAllMatches(legacyHtml, /<img loading="lazy" decoding="async"[^>]+src=["']([^"']+)["']/i);
+      const accessImages = images;
       const accessTitles = ["搭乘國鐵 (JR)", "開車前往", "乘坐巴士"];
       const accessNotes = [
         snippet || "xxxx",
@@ -1164,10 +1135,29 @@ function ResortCoursePage() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0b1d2a] text-white flex flex-col">
-      <SiteHeader forceTransparent forceDarkText={isPriceLanding} forceLogoColor={isPriceLanding} />
+    <div className={`min-h-screen flex flex-col ${resortInfo ? 'bg-[#0b1d2a] text-white' : 'bg-[#f7f8fa] text-[#1f2937]'}`}>
+      <SiteHeader forceTransparent forceDarkText={!resortInfo || isPriceLanding} forceLogoColor={!resortInfo || isPriceLanding}
+        priceCurrencyControl={resortMeta && (resortInfo || showPricesWithoutIntro) && <PublicCurrencySelect preview={pricePreview} />} />
       <main className="flex-1 w-full">
-        {!isPriceLanding && (
+        {!resortInfo && (
+          <section className="mx-auto max-w-4xl px-6 pt-32 pb-12 text-center">
+            <h1 className="text-3xl font-semibold font-display">{resortName || t("雪場資訊")}</h1>
+            <p role={detailError ? "alert" : "status"} className={`mt-4 ${detailError ? "text-red-700" : "text-[#475569]"}`}>
+              {detailError
+                ? t("雪場資料暫時無法載入，請稍後再試。")
+                : detailPending
+                  ? t("雪場資料載入中。")
+                  : t(resortMeta ? "雪場介紹準備中。" : "目前沒有已發布的雪場資料。")}
+            </p>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-x-6">
+              <SiteLink to="/course/hokkaido" className="inline-flex min-h-11 items-center underline">{t("回雪場列表")}</SiteLink>
+              {resortMeta && (hasPublicPricing && !showPricesWithoutIntro
+                ? <SiteLink to={`/course/${resort}/price`} className="inline-flex min-h-11 items-center underline">{t("查看課程價目")}</SiteLink>
+                : <SiteLink to="/booking" className="inline-flex min-h-11 items-center underline">{t("預約課程")}</SiteLink>)}
+            </div>
+          </section>
+        )}
+        {resortInfo && !isPriceLanding && (
           <section ref={heroSectionRef} className={`relative overflow-hidden text-[#1f2937] ${heroImage ? "bg-[#f3f0ea]" : "bg-gradient-to-br from-[#17384f] via-[#285a72] to-[#102838]"}`}>
           <div className="absolute inset-0">
             {heroImage && (
@@ -1181,7 +1171,7 @@ function ResortCoursePage() {
           {previousResort && nextResort && (
             <>
               <SiteLink
-                to={previousResort.route}
+                to={previousResort.detailRoute}
                 className={`group absolute bottom-6 left-6 z-20 flex flex-col items-center gap-2 text-white/80 transition-all duration-300 ${
                   isHeroActive
                     ? "opacity-100 translate-x-0"
@@ -1207,7 +1197,7 @@ function ResortCoursePage() {
                 </span>
               </SiteLink>
               <SiteLink
-                to={nextResort.route}
+                to={nextResort.detailRoute}
                 className={`group absolute bottom-6 right-6 z-20 flex flex-col items-center gap-2 text-white/80 transition-all duration-300 ${
                   isHeroActive
                     ? "opacity-100 translate-x-0"
@@ -1333,14 +1323,15 @@ function ResortCoursePage() {
           </section>
         )}
 
-        <section
+        {resortInfo && !isPriceLanding && resortMeta && <ResortWeather resortSlug={resortMeta.slug} />}
+        {(resortInfo || showPricesWithoutIntro) && <section
           ref={tabSectionRef}
           className={`bg-white text-[#1f2937] border-t border-[#e2e8f0] ${
-            isPriceLanding ? "pt-24 md:pt-28" : ""
+            resortInfo && isPriceLanding ? "pt-24 md:pt-28" : ""
           }`}
         >
           <div className="max-w-6xl mx-auto px-6 py-10">
-            <div className="border-b border-[#e2e8f0]">
+            {resortInfo && <div className="border-b border-[#e2e8f0]">
               <div className="flex flex-wrap items-center justify-center gap-12 md:gap-16 text-base md:text-lg font-semibold text-[#6b7280] font-display">
                 {tabItems.map((item) => {
                   const isActive = item.slug === activeTabSlug;
@@ -1372,9 +1363,9 @@ function ResortCoursePage() {
                   );
                 })}
               </div>
-            </div>
+            </div>}
 
-            {activeTabSlug === "price" ? (
+            {showPricesWithoutIntro || activeTabSlug === "price" ? (
               <div className="mt-10 space-y-6">
                 <section className="bg-white text-[#1f2937]">
                   <div className="max-w-6xl mx-auto px-6 py-14 space-y-12">
@@ -1383,7 +1374,7 @@ function ResortCoursePage() {
                         {resortMeta?.nameEnglish ? `${resortMeta.nameEnglish} COURSE PRICING` : "SKI COURSE PRICING"}
                       </p>
                       <h2 className="text-2xl font-semibold tracking-wide font-display">
-                        {resortMeta?.nameChinese ? t("{resort}課程價目表", {resort: resortMeta.nameChinese}) : t("滑雪課程價目表")}
+                        {priceResortName ? t("{resort}課程價目表", {resort: priceResortName}) : t("滑雪課程價目表")}
                       </h2>
                     </div>
 
@@ -1430,6 +1421,7 @@ function ResortCoursePage() {
                               {pricePlan?.period || t('請至預約流程即時計價')}
                             </span>
                           </p>
+                          <PublicCurrencyNotice preview={pricePreview} />
                         </div>
 
                         <div
@@ -1500,14 +1492,14 @@ function ResortCoursePage() {
                                   {row.label}
                                 </div>
                                 <div
-                                  className="px-4 py-3 text-center text-base"
+                                  className="px-2 py-3 text-center text-base md:px-4"
                                   style={{ color: priceTextColor }}
                                 >
                                   {row.full}
                                 </div>
                                 {showHalfDay && (
                                   <div
-                                    className="px-4 py-3 text-center text-base"
+                                    className="px-2 py-3 text-center text-base md:px-4"
                                     style={{ color: priceTextColor }}
                                   >
                                     {row.half}
@@ -1625,16 +1617,16 @@ function ResortCoursePage() {
               </div>
             ) : null}
           </div>
-        </section>
+        </section>}
       </main>
-      <section className="bg-[#f7f8fa] text-[#1f2937] border-t border-[#e2e8f0]">
+      {resortInfo && <section className="bg-[#f7f8fa] text-[#1f2937] border-t border-[#e2e8f0]">
         <div className="max-w-6xl mx-auto px-6 py-16">
           <h2 className="text-2xl font-semibold text-[#1f2937] font-display text-center">{t("查看其他雪場")}</h2>
           <div className="mt-6">
             <HokkaidoMap resorts={skiResorts} />
           </div>
         </div>
-      </section>
+      </section>}
       <SiteFooter />
     </div>
   );

@@ -94,14 +94,17 @@ from .insurance_cutoff import (
 from .lesson_member_origins import evidence_bookings, evidence_dates, evidence_members, live_origins, prefetch_member_origins
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
 from .insurance_order_sync import (
-    FORM_VERSION_KEY, PENDING_KEY, STALE_FORM, form_version, lock_order, selected_places, sync_order_insurance,
+    FORM_VERSION_KEY, PENDING_KEY, SHARED_FIELDS, STALE_FORM, form_version, lock_order,
+    selected_places, sync_order_insurance,
 )
 from .insurance_eligibility import (
-    RESIDENCY_CHOICES, RESIDENCY_KEY, has_protected_insurance, insurance_operation_block, member_insurance_eligibility,
+    RESIDENCY_CHOICES, RESIDENCY_KEY, has_protected_insurance, insurance_operation_block,
+    insurance_submission_locked, member_insurance_eligibility,
 )
 from .participant_invitations import InvitationError, accept_invitation, binding_status, check_invitation, issue_invitation
 from .payment_access import can_access_payment, payment_url_for_group
-from .staff_link_snapshot import public_staff_cart_snapshot
+from .staff_link_snapshot import public_staff_cart_snapshot, staff_cart_course_names
+from .lesson_coach_fees import STAFF_FEE_KEY, cart_lesson_fees, policy_for, template_waives
 from .staff_link_holds import release_holds, transfer_hold_requirement
 from .newebpay_settings import order_card_allowed, order_gateway
 from .password_reset_email import build_password_reset_message
@@ -564,7 +567,7 @@ def validate_unique_cart_lessons(courses):
         seen.add(lesson)
 
 
-def compute_cart_item_pricing_authoritative(item):
+def compute_cart_item_pricing_authoritative(item, *, trusted_staff=False, tenant=None):
     courses = item.get('courses') or []
     if not courses:
         raise ValueError('購物車項目缺少課程')
@@ -574,6 +577,8 @@ def compute_cart_item_pricing_authoritative(item):
     except Resorts.DoesNotExist:
         raise ValueError(f"找不到雪場 {item.get('resort')}")
 
+    if tenant is not None and resort.client_id != tenant.pk:
+        raise ValueError('選課雪場不屬於此學校')
     first_course = courses[0]
     try:
         course_type = CourseType.objects.select_related('category').get(id=first_course['courseTypeId'])
@@ -586,6 +591,7 @@ def compute_cart_item_pricing_authoritative(item):
     ability_level_counts = normalize_student_level_counts(item, people_count)
     course_fees = []
     template_names = []
+    lesson_templates = []
     duration_hours_total = 0
     group_course_template = select_cart_group_course_template(courses, course_type, resort)
     validate_unique_cart_lessons(courses)
@@ -601,6 +607,7 @@ def compute_cart_item_pricing_authoritative(item):
             course_date=course['date'],
         ))
         template = CourseTemplate.objects.filter(id=course.get('courseTemplateId')).first()
+        lesson_templates.append(template)
         if template:
             template_names.append(template.name)
         if template and template.minimum_student_level:
@@ -622,6 +629,11 @@ def compute_cart_item_pricing_authoritative(item):
         course_template=group_course_template,
     )
 
+    lesson_fees = cart_lesson_fees(
+        item, resort, coach_instance, lesson_templates, coach_fee // len(courses), trusted_staff=trusted_staff,
+    )
+    if lesson_fees is not None:
+        coach_fee = sum(fee['coach'] for fee in lesson_fees)
     service_type = infer_cart_item_service_type(course_type, template_names)
     course_fee = sum(course_fees)
     subtotal = course_fee + coach_fee + language_fee + equipment_fee
@@ -632,6 +644,7 @@ def compute_cart_item_pricing_authoritative(item):
         'service_type': service_type,
         'course_fee': int(course_fee),
         'course_fees': course_fees,
+        'lesson_coach_fees': lesson_fees,
         'coach_fee': int(coach_fee),
         'language_fee': int(language_fee),
         'equipment_fee': int(equipment_fee),
@@ -824,11 +837,12 @@ def discount_rule_can_stack(rule, applied_discounts):
 
 
 def calculate_cart_discount_summary(
-    cart_data, tenant_client, user=None, contact_info=None, discount_code='', *, assume_returning_customer=False, locale=None,
+    cart_data, tenant_client, user=None, contact_info=None, discount_code='', *,
+    assume_returning_customer=False, trusted_staff=False, locale=None,
 ):
     cart_items = []
     for item in cart_data:
-        cart_items.append(compute_cart_item_pricing_authoritative(item))
+        cart_items.append(compute_cart_item_pricing_authoritative(item, trusted_staff=trusted_staff, tenant=tenant_client))
 
     subtotal = sum(item['subtotal'] for item in cart_items)
     remaining_by_index = {index: item['subtotal'] for index, item in enumerate(cart_items)}
@@ -1207,7 +1221,7 @@ class SiteContentListAPI(APIView):
                 for row in data:
                     metadata = row['metadata']
                     mode = metadata.get('article_mode') or ('external' if row['link_url'] and not row['body'] else 'internal')
-                    row['metadata'] = {key:value for key,value in metadata.items() if key not in ('article','blocks','page')}
+                    row['metadata'] = {key:value for key,value in metadata.items() if key not in ('article','blocks','guide_blocks','guide_interactive_blocks','page')}
                     row['metadata']['article_mode'] = mode
                     row['body'] = ''
             elif any(isinstance(row['metadata'].get('article'),dict) for row in data):
@@ -1956,10 +1970,14 @@ class CalculatePriceAPI(APIView):
                 bookings_count=bookings_count,
                 course_template=template,
             )
+            lesson_fee_policy = policy_for(resort.client)
+            if template_waives(lesson_fee_policy, template.pk):
+                coach_fee = 0
             return Response({
                 'price': price,
                 'course_fee': price,
                 'coach_fee': coach_fee,
+                **({'lesson_coach_fee_enabled': True} if lesson_fee_policy is not None else {}),
                 'language_fee': language_fee,
                 'equipment_rental_fee': equipment_fee,
                 'total_price': price + coach_fee + language_fee + equipment_fee,
@@ -2567,6 +2585,35 @@ def quote_reservation_rewards(request, tenant, user, summary, *, preview=False):
     }
 
 
+def _staff_checkout_cart(link, cart_data):
+    if not link.cart_snapshot:
+        return cart_data, False
+    public_snapshot = public_staff_cart_snapshot(link.cart_snapshot)
+    if cart_data != public_snapshot:
+        raise ValueError('代客訂課連結的課程內容已變更，請向工作人員索取新連結')
+    if link.quoted_total is None:
+        return public_snapshot, False
+
+    # The matching public cart identifies the stored lessons; use only decisions from their saved quote.
+    snapshot = public_staff_cart_snapshot(link.cart_snapshot, include_staff_fee=True)
+    has_approved_fee = False
+    for item in snapshot:
+        for course in item['courses']:
+            decision = course.pop(STAFF_FEE_KEY, None)
+            if (
+                isinstance(decision, dict)
+                and decision.get('source') == 'staff_link'
+                and decision.get('version') == 1
+                and decision.get('mode') in ('charge', 'waive')
+                and type(decision.get('actor_id')) is int and decision['actor_id'] > 0
+                and isinstance(decision.get('reason'), str) and decision['reason'].strip()
+                and type(course.get('coachFee')) is int and course['coachFee'] >= 0
+            ):
+                course[STAFF_FEE_KEY] = decision
+                has_approved_fee = True
+    return snapshot, has_approved_fee
+
+
 class DiscountPreviewAPI(APIView):
     """
     POST /api/discount-preview/
@@ -2584,11 +2631,20 @@ class DiscountPreviewAPI(APIView):
                 }, status=status.HTTP_400_BAD_REQUEST)
 
             tenant_client = resolve_tenant_client(client_code)
+            trusted_staff_price = False
+            if token := request.data.get('staff_link'):
+                staff_link = StaffBookingLink.objects.filter(token=token, client=tenant_client).first()
+                version = request.data.get('staff_link_version', 0)
+                if (not staff_link or not staff_link.is_available or type(version) is not int
+                        or version != staff_link.snapshot_version):
+                    raise ValueError('代客訂課連結內容已變更，請重新確認金額')
+                cart_data, trusted_staff_price = _staff_checkout_cart(staff_link, cart_data)
             summary = calculate_cart_discount_summary(
                 cart_data,
                 tenant_client,
                 user=get_request_user_or_none(request),
                 contact_info=normalize_contact_info(request),
+                trusted_staff=trusted_staff_price,
                 discount_code=request.data.get('discount_code') or request.data.get('discountCode') or '',
                 locale=request.data.get('checkout_locale'),
             )
@@ -2720,6 +2776,7 @@ class CreateReservationAPI(APIView):
             cart_data = request.data.get('cart', [])
             staff_link_token = request.data.get('staff_link')
             staff_link = None
+            trusted_staff_price = False
             if staff_link_token:
                 # Hold writers and checkout must acquire the tenant before the link.
                 staff_link = StaffBookingLink.objects.select_for_update().filter(
@@ -2734,8 +2791,7 @@ class CreateReservationAPI(APIView):
                     }, status=409)
                 if not staff_link.is_available:
                     return Response({'code': 400, 'msg': '這個代客訂課連結已失效，請向工作人員索取新連結'}, status=400)
-                if staff_link.cart_snapshot and cart_data != public_staff_cart_snapshot(staff_link.cart_snapshot):
-                    return Response({'code': 400, 'msg': '代客訂課連結的課程內容已變更，請向工作人員索取新連結'}, status=400)
+                cart_data, trusted_staff_price = _staff_checkout_cart(staff_link, cart_data)
                 contact_info['staff_link_token'] = str(staff_link.token)
 
             if not cart_data:
@@ -2829,6 +2885,7 @@ class CreateReservationAPI(APIView):
                 contact_info=contact_info,
                 discount_code=discount_code,
                 locale=request.data.get('checkout_locale'),
+                trusted_staff=trusted_staff_price,
             )
             if discount_code and discount_summary.get('discount_code_error'):
                 if transfers:
@@ -2837,6 +2894,10 @@ class CreateReservationAPI(APIView):
                     'code': 400,
                     'msg': discount_summary['discount_code_error']
                 }, status=status.HTTP_400_BAD_REQUEST)
+
+            item_pricing = discount_summary.get('item_pricing') or []
+            if (item_pricing or trusted_staff_price) and len(item_pricing) != len(cart_data):
+                raise PriceCalculationError('無法核對每組課程價格，請重新試算')
 
             created_group_ids = []
             created_reservations = []
@@ -2867,6 +2928,7 @@ class CreateReservationAPI(APIView):
                     discount_amount=item_discount_amount,
                     applied_discounts=item_applied_discounts,
                     learner_choices=learner_choices[index],
+                    lesson_fee_snapshots=item_pricing[index].get('lesson_coach_fees') if item_pricing else None,
                 )
                 created_group_ids.append(group_id)
                 created_reservations.append(reservation)
@@ -3181,6 +3243,7 @@ class CreateReservationAPI(APIView):
         discount_amount=0,
         applied_discounts=None,
         learner_choices=None,
+        lesson_fee_snapshots=None,
     ):
         """創建單個預約組及其相關記錄"""
         group=self._create_order_group(user,item,tenant_client,contact_info)
@@ -3192,6 +3255,7 @@ class CreateReservationAPI(APIView):
             discount_amount=discount_amount,
             applied_discounts=applied_discounts or [],
             persist_bookings=True,
+            lesson_fee_snapshots=lesson_fee_snapshots,
         )
 
         if reservation.course_template and reservation.course_template.shared_class_enabled:
@@ -3246,7 +3310,8 @@ class CreateReservationAPI(APIView):
         reservation.save(update_fields=['shared_course_class'])
 
 
-    def _create_reservation(self, group, item, discount_amount=0, applied_discounts=None, *, persist_bookings=False):
+    def _create_reservation(self, group, item, discount_amount=0, applied_discounts=None, *,
+                            persist_bookings=False, lesson_fee_snapshots=None):
         """創建單個預約記錄"""
         from .models import Reservation
 
@@ -3342,6 +3407,8 @@ class CreateReservationAPI(APIView):
             course_template=course_template,
         )
 
+        if lesson_fee_snapshots is not None:
+            coach_fee = sum(fee['coach'] for fee in lesson_fee_snapshots)
         backend_total = course_fee + coach_fee + language_fee + equipment_fee
         applied_discounts = applied_discounts or []
         discount_amount = min(int(discount_amount or 0), backend_total)
@@ -3387,10 +3454,11 @@ class CreateReservationAPI(APIView):
         )
 
         if persist_bookings:
-            for course, lesson_fee in zip(item['courses'], course_fees):
-                self._create_booking(reservation, course, fee_snapshot={
-                    'course': lesson_fee, 'coach': coach_fee // len(course_fees),
-                })
+            coach_snapshots = lesson_fee_snapshots if lesson_fee_snapshots is not None else [
+                {'coach': coach_fee // len(course_fees)} for _ in course_fees
+            ]
+            for course, lesson_fee, coach_snapshot in zip(item['courses'], course_fees, coach_snapshots):
+                self._create_booking(reservation, course, fee_snapshot={'course': lesson_fee, **coach_snapshot})
         return reservation
 
     def _create_booking(self, reservation, course, *, fee_snapshot=None):
@@ -3435,11 +3503,14 @@ class StaffBookingLinkResolveAPI(APIView):
         if not link or not link.is_available:
             return Response({'error': '這個代客訂課連結已失效'}, status=404)
         get_token(request._request)
+        snapshot = public_staff_cart_snapshot(link.cart_snapshot)
+        course_names = staff_cart_course_names(snapshot, client_id=tenant.pk)
         return Response({
             'token': str(link.token), 'title': link.title,
             'campus': {'id': link.campus_id, 'name': link.campus.name},
             'created_by': link.created_by.get_full_name() or link.created_by.username,
-            'cart_snapshot': public_staff_cart_snapshot(link.cart_snapshot),
+            'cart_snapshot': snapshot,
+            **({'course_names': course_names} if course_names else {}),
             'snapshot_version': link.snapshot_version,
             'quoted_total': link.quoted_total,
         }, headers={'Cache-Control': 'no-store'})
@@ -3936,8 +4007,12 @@ class MemberCenterAPI(APIView):
             member = places.filter(reservation__group_id=group_id).first() if group_id else None
             if not member:
                 return Response({'error': '找不到可填寫的學員資料'}, status=404)
+            current_form_version = form_version(member)
+            legacy_after_copy = 'insurance_form_version' not in request.data and current_form_version > 0
             submitted_form_version = request.data.get('insurance_form_version', 0)
-            if type(submitted_form_version) is not int or submitted_form_version != form_version(member):
+            if not legacy_after_copy and (
+                type(submitted_form_version) is not int or submitted_form_version != current_form_version
+            ):
                 return Response({'error': STALE_FORM}, status=409)
             # Reject an unusable selection before the form or a signature is written.
             try:
@@ -4124,6 +4199,23 @@ class MemberCenterAPI(APIView):
                     return Response({'error': INSURANCE_CUTOFF_MESSAGE}, status=400)
             if cutoff_closed or exempt:
                 answers_snapshot['insurance'] = member.pre_course_answers.get('insurance', answers_snapshot['insurance'])
+            if legacy_after_copy:
+                # The old page can sign this course without overwriting insurance copied from another one.
+                previous_answers = saved_section_answers(member, waiver_document, 'insurance')
+                changes = [
+                    key for key in SHARED_FIELDS
+                    if (existing_insurance.get(key) or '') != (insurance_data.get(key) or '')
+                ]
+                updated_answers = answers_snapshot['insurance'].get('answers', {})
+                would_clear_signature = member.waiver_completed_at and not waiver_agreed
+                if (would_clear_signature or any(existing_insurance.get(key) for key in changes)
+                        or any(value not in (None, '', []) and updated_answers.get(key) != value
+                               for key, value in previous_answers.items())):
+                    return Response({'error': STALE_FORM}, status=409)
+                # Signer details still belong to this waiver even if insurance has already been submitted.
+                if (any(not key.startswith(('waiver_', 'guardian_')) for key in changes)
+                        or updated_answers != previous_answers) and insurance_submission_locked(member):
+                    return Response({'error': STALE_FORM}, status=409)
             existing_experience = member.pre_course_answers.get('experience')
             if existing_experience is not None:
                 answers_snapshot['experience'] = existing_experience
@@ -4220,6 +4312,8 @@ class MemberCenterAPI(APIView):
             for key in (PENDING_KEY, FORM_VERSION_KEY):
                 if key in (member.pre_course_answers or {}):
                     answers_snapshot[key] = member.pre_course_answers[key]
+            if legacy_after_copy:
+                answers_snapshot[FORM_VERSION_KEY] = current_form_version + 1
             member.pre_course_answers = preserve_insurance_intake(member, answers_snapshot)
             member.waiver_signature = waiver_signature if waiver_agreed else ''
             member.waiver_document_version = waiver_document['version'] if waiver_agreed else ''

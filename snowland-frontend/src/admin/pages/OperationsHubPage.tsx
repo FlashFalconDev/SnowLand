@@ -9,13 +9,13 @@ import { fetchCampuses } from '../api/campuses'
 import { fetchAdminMe } from '../api/auth'
 import { hasAdminPermission } from '../permissions'
 import {
-  calculatePayroll, calculatePayrollBatch, fetchPayrollCandidates, type PayrollBatchInput, type PayrollBatchResult, type PayrollLine, type PayrollStatement, type PayrollUnfinishedCoach,
+  calculatePayroll, calculatePayrollBatch, fetchPayrollCandidates, type PayrollBatchInput, type PayrollBatchResult, type PayrollRestoreCandidate, type PayrollLine, type PayrollStatement, type PayrollUnfinishedCoach,
   createStaffBookingLink, fetchEvaluations, fetchNotificationDeliveries,
   fetchNotificationTemplates, fetchNotificationCourseOptions, fetchPayrollStatements, fetchPayrollCoaches, fetchStaffBookingLinks, fetchPayRules, saveNotificationTemplate, addPayrollAdjustment, editPayrollAdjustment, removePayrollAdjustment, deletePayrollDraft,
   fetchInsuranceRecords, INSURANCE_PAGE_SIZE, exportInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecord, type InsuranceRecordDetail, type PreCourseFormSnapshot,
   correctInsuranceDocument, fetchInsuranceDocumentNumber,
   fetchCourseUploadLimits, uploadCourseFile,
-  previewStaffBookingLink, updateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
+  previewNewStaffBookingLink, previewStaffBookingLink, updateStaffBookingLink, deactivateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
   confirmCoachCourseCompletion, fetchCoachCourseCompletion, saveEvaluationDisplayName, savePendingEvaluation,
   updateEvaluation, type Evaluation, type EvaluationDateFilters, type EvaluationPage, type PendingEvaluation,
 } from '../api/operations'
@@ -211,7 +211,10 @@ type PayrollReview = {
   campusName: string
   periods: string[]
   eligibleCount: number
+  alreadyPaid?: boolean
   emptyDraft?: true
+  restore?: PayrollRestoreCandidate[]
+  overlappingArchivedDraft?: string[]
   unfinished?: PayrollUnfinishedCoach[]
 }
 
@@ -286,11 +289,16 @@ function PayrollPanel() {
     })
   }
   const run = useMutation({
-    mutationFn: async ({ input, emptyDraft }: PayrollReview) => {
+    mutationFn: async ({ input, emptyDraft, restore }: PayrollReview) => {
       const ids = input.mode === 'coaches' ? input.coach_ids : input.statement_ids
       for (let offset = 0; offset < ids.length; offset += payrollBatchSize) {
         const selected = ids.slice(offset, offset + payrollBatchSize)
-        const part = input.mode === 'coaches' ? { ...input, coach_ids: selected } : { ...input, statement_ids: selected }
+        const confirmations = restore?.filter(row => selected.includes(row.coach_id)).map(
+          ({ coach_id, token }) => ({ coach_id, token }),
+        )
+        const part = input.mode === 'coaches' ? { ...input, coach_ids: selected,
+          ...(confirmations?.length ? { restore_confirmations: confirmations } : {}),
+        } : { ...input, statement_ids: selected }
         let response: Awaited<ReturnType<typeof calculatePayrollBatch>>
         try {
           if (emptyDraft && part.mode === 'coaches') {
@@ -326,6 +334,10 @@ function PayrollPanel() {
           ['calculated', 'skipped_locked', 'not_accessible'].includes(row.status)).map(row => row.statement_id))
         setSelectedDrafts(current => current.filter(id => !updated.has(id)))
         setProgress({ complete: offset + selected.length, total: ids.length })
+        if (response.results.some(row => row.status === 'restore_confirmation_required')) {
+          setRunError('草稿或結算條件已變更，請重新確認還原名單。')
+          return
+        }
       }
     },
     retry: false,
@@ -371,14 +383,26 @@ function PayrollPanel() {
         return
       }
       const eligibleCount = preview.list.filter(coach => coachIds.includes(coach.id)).length
-      const emptyDraft = !form.all && coachIds.length === 1 && eligibleCount === 0
+      const restore = preview.restore_candidates?.filter(row => coachIds.includes(row.coach_id))
+      const overlappingArchivedDraft = coachIds.filter(id => preview.overlapping_archived_draft_coach_ids?.includes(id)
+        && !preview.locked_coach_ids.includes(id) && !preview.blocked_archive_coach_ids?.includes(id)
+        && !restore?.some(row => row.coach_id === id))
+        .map(id => campusCoaches.get(id) ?? preview.list.find(row => row.id === id)?.name ?? '')
+        .filter(Boolean)
+      const singleCoach = !form.all && coachIds.length === 1
+      const alreadyPaid = singleCoach && preview.paid_coach_ids?.includes(coachIds[0]) === true
+      const emptyDraft = singleCoach && !alreadyPaid && eligibleCount === 0
         && Array.isArray(preview.locked_coach_ids) && !preview.locked_coach_ids.includes(coachIds[0])
+        && !preview.blocked_archive_coach_ids?.includes(coachIds[0])
       setReview({
         input: { ...period, mode: 'coaches', coach_ids: coachIds },
         campusName: activeCampuses.find(campus => campus.id === period.campus)?.name ?? '',
         periods: [period.period_start + '～' + period.period_end],
         eligibleCount,
+        alreadyPaid,
         emptyDraft: emptyDraft || undefined,
+        restore,
+        overlappingArchivedDraft,
         unfinished: form.all ? preview.unfinished : undefined,
       })
     } catch (error) {
@@ -412,7 +436,8 @@ function PayrollPanel() {
       setSelectedDrafts(current => checked ? [...current, row.id] : current.filter(id => id !== row.id))
     }} />
   const batchLabels = { calculated: '草稿已儲存', skipped_locked: '薪資已鎖定，略過',
-    missing_rule: '缺薪資規則', not_accessible: '無法存取，略過', no_work: '本期沒有可結算項目', failed: '計算失敗' }
+    missing_rule: '缺薪資規則', not_accessible: '無法存取，略過', no_work: '本期沒有可結算項目', failed: '計算失敗',
+    restore_confirmation_required: '須重新確認還原', archive_blocked: '封存薪資單無法還原' }
   const payrollResorts = (row: PayrollStatement) => (
     <p className="text-xs text-gray-600 dark:text-gray-300">雪場：{row.resort_summary?.join('、') || '未留存'}</p>
   )
@@ -469,12 +494,25 @@ function PayrollPanel() {
         <div className="space-y-1 text-sm">
           <p>校區：{review.campusName}</p>
           {review.periods.map(value => <p key={value}>期間：{value}</p>)}
-          {review.emptyDraft ? <p>這位本期沒有可結算項目，仍要開空白草稿嗎？</p> : <>
+          {review.alreadyPaid && <p>這位教練在所選校區與期間的薪資單已發放，將略過。</p>}
+          {!review.alreadyPaid && (review.emptyDraft ? <p>這位本期沒有可結算項目，仍要開空白草稿嗎？</p> : <>
             <p>{review.input.mode === 'drafts' ? '已選草稿' : '本期符合'} {review.eligibleCount} {review.input.mode === 'drafts' ? '張' : '位'}</p>
             {review.input.mode === 'coaches' && review.input.coach_ids.length !== review.eligibleCount &&
               <p>已選 {review.input.coach_ids.length} 位。沒有可結算項目的教練會列為略過。</p>}
-          </>}
+          </>)}
         </div>
+        {!!review.overlappingArchivedDraft?.length && (
+          <div role="status" className="rounded-md bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+            <p>這位教練有刪過的草稿</p>
+            <p>{review.overlappingArchivedDraft.join('、')}。舊草稿與所選期間部分重疊，確認後會另外開新單。</p>
+          </div>
+        )}
+        {!!review.restore?.length && <div className="rounded-md bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+          <p>{review.restore.length} 位的草稿之前刪除過，確認後會還原並重新計算，原本的手動項目會一起回來</p>
+          <ul className="mt-1 max-h-36 list-disc overflow-y-auto pl-5">
+            {review.restore.map(row => <li key={row.coach_id}>{row.name}</li>)}
+          </ul>
+        </div>}
         <div className="flex justify-end gap-3">
           <button type="button" className="min-h-11 rounded border px-3" onClick={() => setReview(null)}>取消</button>
           <button type="button" className="min-h-11 rounded bg-violet-700 px-3 text-white" onClick={submit}>{review.emptyDraft ? '確認開空白草稿' : '確認計算'}</button>
@@ -500,7 +538,7 @@ function PayrollPanel() {
           {row.period_start && <span> · {row.period_start}～{row.period_end}</span>}
           <span> · {row.status === 'skipped_locked' && row.statement_status
             ? (payrollLockedLabel[row.statement_status] || batchLabels[row.status]) + '，略過'
-            : batchLabels[row.status]}</span>
+            : row.restored ? '草稿已還原並重新計算' : batchLabels[row.status]}</span>
           {row.unfinished_lesson_count != null && <span className="block text-gray-600 dark:text-gray-300">
             未標記完課 {row.unfinished_lesson_count} 堂</span>}
           {row.reason && row.status !== 'no_work' && row.status !== 'skipped_locked' &&
@@ -542,7 +580,7 @@ function PayrollPanel() {
       {detail.status === 'draft' && <button type="button" disabled={removePayroll.isPending || addManual.isPending} className="mb-2 min-h-10 rounded-lg border border-red-300 px-3 py-2 text-sm font-medium text-red-700 disabled:opacity-40 dark:border-red-800 dark:text-red-300" onClick={() => setPendingDelete({ lineId: null, label: `${detail.coach_name} ${detail.period_start}～${detail.period_end}` })}>刪除這張草稿薪資單</button>}
       {pendingDelete && <div role="alert" className="my-3 rounded-lg border border-red-300 bg-red-50 p-4 text-sm text-red-900 dark:border-red-800 dark:bg-red-950 dark:text-red-200">
         <p className="break-words font-semibold">確認刪除：{pendingDelete.label}？</p>
-        <p className="mt-1">{pendingDelete.lineId === null ? '這張草稿與明細將封存。同一期間須還原原單才能重新結算。' : '只移除此手動項目，應付合計會一起更新。'}</p>
+        <p className="mt-1">{pendingDelete.lineId === null ? '這張草稿與明細將封存。日後選擇相同教練、校區與期間，按「開始計算」並確認後，可還原草稿與原手動項目，再重新計算。' : '只移除此手動項目，應付合計會一起更新。'}</p>
         <div className="mt-3 flex flex-wrap gap-3">
           <button type="button" ref={deleteConfirmRef} disabled={removePayroll.isPending} className="min-h-11 rounded-lg border border-gray-300 bg-white px-4 py-2 text-gray-800 dark:border-gray-600 dark:bg-gray-800 dark:text-white" onClick={() => setPendingDelete(null)}>保留，不刪除</button>
           <button type="button" disabled={removePayroll.isPending} className="min-h-11 rounded-lg bg-red-600 px-4 py-2 font-semibold text-white disabled:opacity-40" onClick={() => removePayroll.mutate()}>{removePayroll.isPending ? '刪除中…' : '確認刪除'}</button>
@@ -983,6 +1021,22 @@ function BookingLinksPanel() {
   const prepareUrl = `/${clientCode}/booking?staff_prepare=1`
   const useCart = editKey ? getStaffBookingDraftStore(clientCode, editKey) : useBookingStore
   const { cart, clearCart } = useCart()
+  type FeeOverride = NonNullable<StaffBookingLink['cart_snapshot'][number]['courses'][number]['coachFeeOverride']>
+  const [feeOverrides, setFeeOverrides] = useState<Record<string, FeeOverride | null>>({})
+  const feeKey = (group: StaffBookingLink['cart_snapshot'][number], course: typeof group.courses[number]) =>
+    JSON.stringify([clientCode, editKey, group.id, group.campusId, group.resort, group.coach,
+      course.courseTemplateId, course.date, course.timeSlotId, course.timeSlotStart, course.timeSlotEnd])
+  const pricedCart = useMemo(() => !Object.keys(feeOverrides).length ? cart : cart.map(group => ({
+    ...group,
+    courses: group.courses.map(course => {
+      const key = feeKey(group, course)
+      const decision = key in feeOverrides ? feeOverrides[key] : course.coachFeeOverride
+      return {...course, coachFeeOverride: decision ?? undefined}
+    }),
+  })), [cart, feeOverrides, clientCode, editKey])
+  const hasFees = pricedCart.some(group => group.courses.some(course => course.coachFeeOverride))
+  const missingFeeReason = pricedCart.some(group =>
+    group.courses.some(course => course.coachFeeOverride && !course.coachFeeOverride.reason.trim()))
   const { campuses, selectedCampus } = useScopedCampuses()
   const activeCampuses = campuses.filter(campus => campus.is_active)
   const linksKey = ['admin', 'staff-booking-links']
@@ -1020,35 +1074,45 @@ function BookingLinksPanel() {
       <li key={index}>{slot.template_name} · {slot.message_zh}</li>,
     )}</ul>
   </div>
-  const create = useMutation({
-    mutationFn: () => {
-      const expires = new Date(form.expires_at)
-      if (Number.isNaN(expires.getTime())) throw new Error('請選擇連結到期時間')
-      return createStaffBookingLink({
+  const newLinkData = () => {
+    const expires = new Date(form.expires_at)
+    if (Number.isNaN(expires.getTime())) throw new Error('請選擇連結到期時間')
+    return {
       campus: Number(form.campus), title: form.title, expires_at: expires.toISOString(),
-      cart_snapshot: cart, hold_capacity: holdChoice,
-      })
-    },
+      cart_snapshot: pricedCart, hold_capacity: holdChoice,
+    }
+  }
+  const previewNew = useMutation({
+    mutationFn: async () => ({cart: pricedCart, price: await previewNewStaffBookingLink(newLinkData())}),
+    onError: error => showLinkError(error, '試算失敗'),
+  })
+  const newQuote = previewNew.data?.cart === pricedCart ? previewNew.data.price : undefined
+  const create = useMutation({
+    mutationFn: () => createStaffBookingLink({
+      ...newLinkData(),
+      expected_quote: newQuote ? {subtotal: newQuote.subtotal, total: newQuote.total} : undefined,
+    }),
     onMutate: () => setConflicts([]),
     onSuccess: () => {
       invalidateAfterHoldChange(qc, linksKey)
       clearCart()
+      setFeeOverrides({})
       setHoldCapacity(true)
       setForm(current => ({ ...current, title: '' }))
       notify.success('已建立含課程明細的訂課連結')
     },
     onError: error => showLinkError(error, '建立連結失敗'),
   })
-  const editPayload = { cart_snapshot: cart, snapshot_version: editing?.snapshot_version ?? 0 }
+  const editPayload = { cart_snapshot: pricedCart, snapshot_version: editing?.snapshot_version ?? 0 }
   const showEditError = (error: unknown) => {
     showLinkError(error, '修改連結失敗')
     qc.invalidateQueries({ queryKey: linksKey })
   }
   const preview = useMutation({
-    mutationFn: async () => ({ cart, price: await previewStaffBookingLink(editing!.id, editPayload) }),
+    mutationFn: async () => ({ cart: pricedCart, price: await previewStaffBookingLink(editing!.id, editPayload) }),
     onError: showEditError,
   })
-  const quote = preview.data?.cart === cart ? preview.data.price : undefined
+  const quote = preview.data?.cart === pricedCart ? preview.data.price : undefined
   const update = useMutation({
     mutationFn: () => updateStaffBookingLink(editing!.id, { ...editPayload, hold_capacity: holdChoice }, quote!),
     onMutate: () => setConflicts([]),
@@ -1086,6 +1150,42 @@ function BookingLinksPanel() {
     <DisciplineBadge discipline={disciplineFromText(group.courseCategory)} />
     <span>{group.resortName} · {(group.courses || []).map(course => `${course.courseTemplateName} ${course.date}`).join('、')} · {group.peopleCount} 人</span>
   </li>
+  const feeEditor = data?.can_adjust_lesson_fee && pricedCart.length > 0 && (
+    <fieldset className="my-4 space-y-2 rounded-lg border border-gray-200 p-3 dark:border-gray-600">
+      <legend className="px-1 text-sm font-semibold">逐堂指定費</legend>
+      {pricedCart.flatMap(group => group.courses.map(course => {
+        const key = feeKey(group, course)
+        const decision = course.coachFeeOverride
+        return <div key={key} className="grid gap-2 sm:grid-cols-2">
+          <Field label={`${course.courseTemplateName} ${course.date} ${course.timeSlotStart ?? ''}`}>
+            <select className={inputClass} value={decision?.mode ?? 'inherit'} onChange={event => {
+              const mode = event.target.value
+              setFeeOverrides(previous => ({...previous, [key]: mode === 'charge' || mode === 'waive'
+                ? {mode, reason: decision?.reason ?? ''} : null}))
+            }}>
+              <option value="inherit">沿用</option>
+              <option value="charge">按規則收</option>
+              <option value="waive">免收</option>
+            </select>
+          </Field>
+          {decision && <Field label="逐堂調整原因">
+            <input className={inputClass} maxLength={1000} value={decision.reason} onChange={event => {
+              const reason = event.target.value
+              setFeeOverrides(previous => ({...previous, [key]: {...decision, reason}}))
+            }}/>
+          </Field>}
+        </div>
+      }))}
+    </fieldset>
+  )
+  const deactivate = useMutation({
+    mutationFn: deactivateStaffBookingLink,
+    onSuccess: () => {
+      invalidateAfterHoldChange(qc, linksKey)
+      notify.success('已停用訂課連結')
+    },
+    onError: error => showLinkError(error, '停用連結失敗'),
+  })
   const amount = (value: number) => `NT$ ${value.toLocaleString()}`
   const difference = (value: number) => `${value > 0 ? '+' : ''}${value.toLocaleString()}`
   const copy = async (url: string) => {
@@ -1113,6 +1213,7 @@ function BookingLinksPanel() {
           {cart.map(cartGroupLine)}
         </ul>
         {cart.length > 0 && !validEditCart && <p role="alert" className="mt-2 text-sm text-red-600">請選擇原校區且有課程的組別。</p>}
+        {feeEditor}
         {holdOption}
         {conflictList}
         {quote && <div role="status" className="mt-4 rounded-lg bg-gray-50 p-4 text-sm dark:bg-gray-900">
@@ -1125,7 +1226,7 @@ function BookingLinksPanel() {
         </div>}
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <a href={editHref(editKey)} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600">回選課畫面</a>
-          <button type="button" disabled={!validEditCart || preview.isPending || update.isPending} onClick={() => preview.mutate()} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600 disabled:opacity-40">{preview.isPending ? '試算中…' : '試算金額'}</button>
+          <button type="button" disabled={!validEditCart || missingFeeReason || preview.isPending || update.isPending} onClick={() => preview.mutate()} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600 disabled:opacity-40">{preview.isPending ? '試算中…' : '試算金額'}</button>
           <button type="button" disabled={!validEditCart || !quote || preview.isPending || update.isPending} onClick={() => update.mutate()} className="rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}>{update.isPending ? '儲存中…' : '儲存修改'}</button>
           <Link to={consoleUrl} onClick={clearCart} className="px-3 py-2 text-sm underline">取消修改</Link>
         </div>
@@ -1141,12 +1242,22 @@ function BookingLinksPanel() {
         {cart.length ? <><b>已選 {cart.length} 組課程</b><ul className="mt-2 space-y-1">{cart.map(cartGroupLine)}</ul></> : '尚未選課。按「先幫客人選課」，完成後回到此頁建立連結。'}
       </div>
       {cart.length > 0 && !cartCampusMatches && <p role="alert" className="mb-3 text-sm text-red-600">同一連結只能包含同一校區且有課程的組別，請回選課畫面調整。</p>}
+      {feeEditor}
       <div className="grid items-end gap-3 md:grid-cols-4">
         <Field label="訂單歸屬校區"><select className={inputClass} value={form.campus} onChange={e => setForm({ ...form, campus: e.target.value })}><option value="">請選校區</option>{activeCampuses.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
         <Field label="用途／客人名稱"><input className={inputClass} placeholder="例如：王小姐三日課" value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} /></Field>
         <Field label="連結失效時間"><input className={inputClass} type="datetime-local" value={form.expires_at} onChange={e => setForm({ ...form, expires_at: e.target.value })} /></Field>
-        <button disabled={!cartCampusMatches || Number(form.campus) !== selectedCartCampus || !form.title || create.isPending} onClick={() => create.mutate()} className="flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}><Plus size={16} />建立連結</button>
+        <button disabled={!cartCampusMatches || Number(form.campus) !== selectedCartCampus || !form.title || create.isPending || missingFeeReason || (hasFees && !newQuote)} onClick={() => create.mutate()} className="flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}><Plus size={16} />建立連結</button>
       </div>
+      {data?.can_adjust_lesson_fee && hasFees && <div className="mt-3 space-y-2">
+        <button type="button" className="min-h-11 rounded-lg border border-violet-300 px-4 text-sm font-semibold"
+          disabled={!cartCampusMatches || Number(form.campus) !== selectedCartCampus || !form.title || missingFeeReason || previewNew.isPending}
+          onClick={() => previewNew.mutate()}>試算逐堂指定費</button>
+        {newQuote && <div role="status" className="text-sm">
+          <StaffPriceGroups groups={newQuote.groups ?? []}/>
+          <p>整單試算 {amount(newQuote.total)}</p>
+        </div>}
+      </div>}
       {holdOption}
       {conflictList}
     </section>}
@@ -1154,7 +1265,8 @@ function BookingLinksPanel() {
       <div className="space-y-3">
         {rows.map(row => <div key={row.id} className="flex flex-col gap-3 rounded-lg border border-gray-100 p-4 dark:border-gray-700 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <b>{row.title}</b><p className="text-xs text-gray-500 dark:text-gray-400">{row.is_available ? '可使用' : '已失效'} · 到期 {new Date(row.expires_at).toLocaleString()}</p>
+            <b>{row.title}</b><p className="text-xs text-gray-500 dark:text-gray-400">{!row.is_active ? '已停用' : row.is_available ? '可使用' : '不可使用'} · 到期 {new Date(row.expires_at).toLocaleString()}</p>
+            {row.has_lesson_fee_snapshot && <p className="text-xs text-gray-500 dark:text-gray-400">含逐堂指定費快照</p>}
             {!!row.cart_snapshot?.length && <ul className="mt-1 space-y-0.5 text-sm text-gray-700 dark:text-gray-200">{row.cart_snapshot.map(cartGroupLine)}</ul>}
             {!!row.capacity_holds?.length && <details className="mt-2 text-sm">
               <summary className="cursor-pointer font-semibold text-violet-700 dark:text-violet-300">
@@ -1170,6 +1282,9 @@ function BookingLinksPanel() {
           <div className="flex flex-wrap gap-2">
             {row.can_edit && <a href={editHref(`${row.id}:${row.snapshot_version}`)} onClick={() => startEdit(row)} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600">修改</a>}
             <button disabled={!row.is_available} onClick={() => copy(row.url)} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600 disabled:opacity-40">複製連結</button>
+            {row.can_edit && <button type="button" disabled={deactivate.isPending} onClick={() => {
+              if (window.confirm('確定停用這個連結？客人將無法再使用，連結及快照會保留。')) deactivate.mutate(row.id)
+            }} className="min-h-11 rounded-lg border border-amber-300 px-3 py-2 text-sm font-semibold text-amber-800 dark:text-amber-200">停用連結</button>}
             {data?.can_release_hold && !!row.capacity_holds?.length && <button type="button" disabled={release.isPending} onClick={() => {
               if (window.confirm('確定釋放這個連結保留的名額？釋放後，其他客人可以預訂這些時段。')) release.mutate(row.id)
             }} className="min-h-11 rounded-lg border border-amber-300 px-3 py-2 text-sm font-semibold text-amber-800 disabled:opacity-40 dark:text-amber-200">釋放保留</button>}
