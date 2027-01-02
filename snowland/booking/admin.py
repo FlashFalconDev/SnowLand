@@ -9,7 +9,11 @@ from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach, PayrollLine
 
 from .evaluation_display_names import set_evaluation_display_name
-from .lesson_member_origins import has_member_origins, has_reconciled_lessons
+from .insurance_cutoff import (
+    INSURANCE_CUTOFF_MESSAGE, INSURANCE_INTAKE_STARTED, changes_insurance_fields,
+    insurance_course_dates, insurance_cutoff_date, insurance_intake_closed, preserve_insurance_intake,
+)
+from .lesson_member_origins import evidence_dates, has_member_origins, has_reconciled_lessons
 from .media_files import PrivateCourseMediaStorage
 from .models import (
     InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, Reservation, ReservationGroup,
@@ -21,7 +25,7 @@ from .split_history import SPLIT_AMENDMENT_MESSAGE, changes_split_purchase, was_
 STALE_MESSAGE = '此預約或堂次剛被其他操作變更，請重新整理頁面後再試'
 PAYROLL_COMPLETION_LOCKED = (
     '這門課有已送出、已確認、已發放或已封存的薪資明細，不能改回未完成，也不能移到別組。請先退回這張薪資單。'
-    '若薪資單已封存，請先由平台管理者還原。'
+    '若薪資單已封存，請先還原。'
 )
 
 
@@ -192,8 +196,8 @@ class CoachAssignmentForm(RenderedValueGuardForm):
 
     def clean_status(self):
         status = self.cleaned_data['status']
-        if self.instance.pk and 'status' in self.changed_data:
-            # Payroll and the notice recheck share the tenant and order locks.
+        if self.instance.pk:
+            # Even an unchanged posted status can become stale before the form takes its locks.
             lock_reservations([self.instance])
             if status != 'completed' and Reservation.all_objects.filter(pk=self.instance.pk, status='completed').exists():
                 _require_unlocked_payroll(booking__reservation_id=self.instance.pk)
@@ -402,11 +406,34 @@ class MemberDetailAdminForm(forms.ModelForm):
 
     def clean(self):
         data = super().clean()
-        if self.instance.pk:
+        saved = self.instance
+        if saved.pk:
             # Lock the row for the rest of the admin transaction, then compare with what is stored now.
-            current = self._meta.model.all_objects.select_for_update().get(pk=self.instance.pk)
-            if data.get('loaded_state_version') != member_state_version(current):
+            saved = self._meta.model.all_objects.select_for_update().get(pk=saved.pk)
+            if data.get('loaded_state_version') != member_state_version(saved):
                 raise forms.ValidationError(STALE_ADMIN_FORM)
+        reservation = data.get('reservation')
+        if not reservation or not reservation.group.client_id:
+            return data
+        answers = data.get('pre_course_answers')
+        old_answers = saved.pre_course_answers
+        new_answers = isinstance(answers, dict) and answers.get('insurance', {}) != (
+            old_answers.get('insurance', {}) if isinstance(old_answers, dict) else {}
+        )
+        new_request = (
+            (data.get('insurance_completed_at') and not saved.insurance_completed_at)
+            or changes_insurance_fields(data.get('insurance_data'), saved.insurance_data)
+            or new_answers
+        )
+        if new_request and insurance_intake_closed(
+            saved, insurance_cutoff_date(reservation.group.client),
+            dates=evidence_dates(saved) if saved.pk and saved.reservation_id == reservation.pk else insurance_course_dates(reservation),
+        ):
+            raise forms.ValidationError(INSURANCE_CUTOFF_MESSAGE)
+        if 'pre_course_answers' in data:
+            if isinstance(answers, dict):
+                answers = {key: value for key, value in answers.items() if key != INSURANCE_INTAKE_STARTED}
+            data['pre_course_answers'] = preserve_insurance_intake(saved, answers)
         return data
 
 
@@ -455,8 +482,6 @@ for scope in SCOPES:
         } else PlatformArchiveAdmin
         if scope.model._meta.model_name == 'payment':
             admin_class = PaymentArchiveAdmin
-        elif scope.model._meta.model_name == 'reservation':
-            admin_class = ReservationAdmin
         elif scope.model._meta.model_name == 'memberdetail':
             admin_class = MemberDetailAdmin
         elif scope.model._meta.model_name == 'booking':
