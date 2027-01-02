@@ -129,7 +129,8 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
       setChooser(null);
       if (nearby.length === 1) {
         const { slug } = nearby[0];
-        setActiveSlug((current) => current === slug ? null : slug);
+        // With the list open no card is showing, so picking the selected marker shows it again.
+        setActiveSlug((current) => current === slug && !chooser ? null : slug);
       }
     }
   };
