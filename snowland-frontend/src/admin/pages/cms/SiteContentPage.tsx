@@ -37,6 +37,7 @@ import { GUIDE_CATEGORIES, guideArticleMode } from '../../../hooks/useSiteConten
 import { firstGuideImage, guideBlocksText, readGuideBlocks, serializeGuideBlocks } from '../../../utils/guideArticleBlocks'
 import type { GuideBlock } from '../../../utils/guideArticleBlocks'
 import { prepareGuideArticleHtml } from '../../../utils/guideArticleHtml'
+import { FAQ_CATEGORIES, FAQ_LOCATION, faqCategoryForSection, faqSectionTitle } from '../../../utils/faqCategories'
 import { toEditorSiteContent, toStoredSiteContent } from '../../utils/articleContent'
 import {
   createSiteContent,
@@ -1199,6 +1200,11 @@ function ContentTile({
   onDelete: () => void
 }) {
   const text = getContentPreviewText(item)
+  const isFaq = item.location_key === FAQ_LOCATION
+  const faqCategory = isFaq ? faqCategoryForSection(faqSectionTitle(item)) : undefined
+  const tags = isFaq
+    ? item.tags?.filter(tag => !FAQ_CATEGORIES.some(({ label, sections }) => tag === label || sections.includes(tag)))
+    : item.tags
   const period = `${formatDateTime(item.start_at) || '不限開始'} / ${formatDateTime(item.end_at) || '不限結束'}`
 
   return (
@@ -1231,7 +1237,12 @@ function ContentTile({
             <span className="rounded-full bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">{period}</span>
             {item.is_pinned && <span className="rounded-full bg-[#fef3c7] px-2 py-1 text-xs font-semibold text-amber-800">置頂</span>}
           </div>
-          {item.location_key !== 'photography.gallery' && <TagList tags={item.tags} />}
+          {isFaq && (
+            <p className="mt-3 text-xs font-semibold text-slate-700 dark:text-slate-200">
+              分類：{faqCategory?.label ?? '未分類'}
+            </p>
+          )}
+          {item.location_key !== 'photography.gallery' && <TagList tags={tags ?? []} />}
           <div className="mt-4 flex justify-end gap-2">
             <button
               type="button"
@@ -1503,6 +1514,10 @@ function ContentDrawer({
     is_pinned: !!item.is_pinned,
   } : makeEmptyForm(initialLocation || groupInfo?.locations[0]?.key, initialLocation ? drawerLocationMap[initialLocation] : groupInfo?.locations[0]))
   const formLocation = drawerLocationMap[form.location_key] || groupInfo.locations[0]
+  const isFaq = form.location_key === FAQ_LOCATION
+  const faqCategory = isFaq
+    ? faqCategoryForSection(faqSectionTitle(form)) ?? (item ? undefined : FAQ_CATEGORIES[0])
+    : undefined
   const isPhotographyPage = ['photography.winter', 'photography.summer'].includes(form.location_key)
   const isAboutPage = ['about.snowland', 'about.join-us'].includes(form.location_key)
   const isHomepagePresentation = ['homepage.hero','homepage.intro','homepage.coaches','homepage.contact'].includes(form.location_key)
@@ -1597,8 +1612,8 @@ function ContentDrawer({
     const normalizedBlocks = normalizeContentBlocks(form.metadata, form.body, form.image_url)
     const metadata = form.location_key === 'course.pricing'
       ? { ...form.metadata, pricing: { columns: ['full', 'half'], ...pricingMetadata } }
-      : form.metadata
-    const preserveDocumentBody = isWaiver || isCheckoutPolicy || form.location_key === 'membership.insurance-notice'
+      : isFaq && !item && faqCategory ? { ...form.metadata, section: faqCategory.sections[0] } : form.metadata
+    const preserveBody = isWaiver || isCheckoutPolicy || form.location_key === 'membership.insurance-notice' || isFaq
     const articleFields: Partial<Pick<SiteContentWriteData, 'title' | 'summary' | 'image_url'>> = {}
     if (isArticlePage) {
       const article = isRecord(metadata.article) ? metadata.article : {}
@@ -1611,15 +1626,15 @@ function ContentDrawer({
       ...form,
       ...articleFields,
       external_id: form.location_key === 'course.resort-pages' ? resortPageSlug : form.external_id,
-      body: preserveDocumentBody || isGuideCms ? form.body : blocksToPlainText(normalizedBlocks),
+      body: preserveBody || isGuideCms ? form.body : blocksToPlainText(normalizedBlocks),
       image_url: isArticlePage ? articleFields.image_url ?? form.image_url
-        : isGuideCms ? form.image_url
+        : isGuideCms || isFaq ? form.image_url
         : form.image_url || getFirstBlockImage(normalizedBlocks),
-      start_at: fromDateTimeInput(toDateTimeInput(form.start_at)),
-      end_at: fromDateTimeInput(toDateTimeInput(form.end_at)),
+      start_at: isFaq ? form.start_at : fromDateTimeInput(toDateTimeInput(form.start_at)),
+      end_at: isFaq ? form.end_at : fromDateTimeInput(toDateTimeInput(form.end_at)),
       display_order: Number(form.display_order) || 0,
       tags: form.tags.map((tag) => tag.trim()).filter(Boolean),
-      metadata: isTracking || isCheckoutPolicy || isInsuranceNotice ? metadata : {
+      metadata: isTracking || isCheckoutPolicy || isInsuranceNotice || isFaq ? metadata : {
         ...(metadata || {}),
         ...(!isGuideCms && { blocks: normalizedBlocks }),
         ...(isArticlePage && isGuideListing && metadata.date !== item?.metadata.date
@@ -1691,6 +1706,22 @@ function ContentDrawer({
                   </select>
                 </label>
               </div>
+              {isFaq && (
+                <label className="mt-4 block">
+                  <span className="mb-1 block text-xs font-medium text-gray-700 dark:text-gray-200">FAQ 分類</span>
+                  <select
+                    value={faqCategory?.slug ?? ''}
+                    className={`${inputClass} min-h-11`}
+                    onChange={(event) => {
+                      const selected = FAQ_CATEGORIES.find(({ slug }) => slug === event.target.value)
+                      if (selected) setForm((prev) => ({ ...prev, metadata: { ...prev.metadata, section: selected.sections[0] } }))
+                    }}
+                  >
+                    {!faqCategory && <option value="" disabled>未分類</option>}
+                    {FAQ_CATEGORIES.map(({ slug, label }) => <option key={slug} value={slug}>{label}</option>)}
+                  </select>
+                </label>
+              )}
               {form.location_key === 'course.pricing' && (
                 <label className="mt-4 block">
                   <span className="mb-1 block text-xs font-medium text-gray-700 dark:text-gray-200">這份價目要顯示在哪個雪場？</span>

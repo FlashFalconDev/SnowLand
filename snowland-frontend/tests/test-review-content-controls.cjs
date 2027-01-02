@@ -5,6 +5,8 @@ const articleContext=vm.createContext({exports:{}})
 vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/admin/utils/articleContent.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,articleContext)
 const guideContext=vm.createContext({exports:{}})
 vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/utils/guideArticleBlocks.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,guideContext)
+const faqContext=vm.createContext({exports:{}})
+vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/utils/faqCategories.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,faqContext)
 const source=fs.readFileSync(path.join(root,'src/admin/pages/cms/SiteContentPage.tsx'),'utf8')
 const groups=[{id:'homepage',label:'首頁',description:'',locations:[{key:'homepage.reviews',label:'學生評價',hint:'',type:'review'}]},
   {id:'photography',label:'攝影作品',description:'',locations:[{key:'photography.gallery',label:'攝影作品',hint:'',type:'media'}]},
@@ -45,9 +47,10 @@ function harness({rulesError=false}={}){
     if(name==='../../utils/articleContent')return articleContext.exports
     if(name==='../../../utils/guideArticleBlocks')return guideContext.exports
     if(name==='../../../utils/guideArticleHtml')return{}
+    if(name==='../../../utils/faqCategories')return faqContext.exports
     throw new Error('Unexpected dependency '+name)
   }})
-  vm.runInContext(ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText+'\nexports.Drawer=ContentDrawer;exports.preview=getContentPreviewText;exports.DraftBlock=DraftBlock;exports.normalize=normalizeCmsStructureGroups;',ctx)
+  vm.runInContext(ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText+'\nexports.Drawer=ContentDrawer;exports.Tile=ContentTile;exports.preview=getContentPreviewText;exports.DraftBlock=DraftBlock;exports.normalize=normalizeCmsStructureGroups;',ctx)
   const custom={groups:[{id:'custom',label:'自訂',locations:[{key:'custom.page',label:'原自訂頁',type:'page'}]}]}
   const normalized=ctx.exports.normalize(custom)
   assert.ok(normalized.some(g=>g.locations.some(l=>l.key==='homepage.courses')),'custom CMS structure must still offer homepage course management')
@@ -56,7 +59,7 @@ function harness({rulesError=false}={}){
   assert.ok(normalized.some(g=>g.id==='membership'&&g.locations.some(l=>l.key==='membership.insurance-notice')),'custom CMS structure must retain insurance management')
   for(const key of ['policy.membership-terms','policy.privacy-policy','policy.cancellation-policy'])assert.ok(normalized.some(g=>g.locations.some(l=>l.key===key)),'custom CMS must retain checkout policy management')
   assert.equal(normalized[0].locations[0].key,'custom.page');assert.equal(custom.groups.length,1)
-  return{block:ctx.exports.DraftBlock,preview:ctx.exports.preview,render:props=>{cursor=0;return ctx.exports.default(props)},drawer:props=>{states.length=0;cursor=0;return ctx.exports.Drawer(props)},drawerAgain:props=>{cursor=0;return ctx.exports.Drawer(props)},refetched:()=>refetched}
+  return{block:ctx.exports.DraftBlock,preview:ctx.exports.preview,tile:ctx.exports.Tile,render:props=>{cursor=0;return ctx.exports.default(props)},drawer:props=>{states.length=0;cursor=0;return ctx.exports.Drawer(props)},drawerAgain:props=>{cursor=0;return ctx.exports.Drawer(props)},refetched:()=>refetched}
 }
 function find(node,predicate){if(!node||typeof node!=='object')return null;if(predicate(node))return node;for(const child of React.Children.toArray(node.props?.children)){const found=find(child,predicate);if(found)return found}return null}
 for(const kind of ['review','media']){
@@ -179,3 +182,72 @@ for(const key of ['policy.membership-terms','policy.privacy-policy','policy.canc
  assert.equal(Object.hasOwn(saved.metadata,'blocks'),false,'Policy must not acquire generic blocks')
 }
 console.log('PASS actual review/gallery workspace, CMS policy text save/preservation, explicit sync notice and retry')
+
+// The FAQ drawer uses the real category data and writes only the existing section key.
+{
+  const app = harness()
+  const faqGroups = [{ id: 'guides', label: '滑雪攻略', description: '', locations: [
+    { key: 'guides.faq', label: '常見問題', hint: '', type: 'faq' },
+  ] }]
+  let payload
+  const props = { groups: faqGroups, group: 'guides', initialLocation: 'guides.faq', item: null,
+    galleryItems: [], resortOptions: [], onClose() {}, onSubmit(data) { payload = data }, isSaving: false }
+  const select = (tree, value) => find(tree, node => node.type === 'select' && node.props.value === value)
+  const submit = (tree) => find(tree, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  const create = app.drawer(props)
+  const defaultCategory = select(create, 'course')
+  assert.deepEqual(React.Children.toArray(defaultCategory.props.children).map(node => node.props.children),
+    ['關於課程', '行前準備', '雪場選擇', '親子相關'])
+  submit(create)
+  assert.equal(payload.metadata.section, '預訂課程時')
+  const original = { ...payload, id: 17, body: '<p>原有正文</p>', tags: ['上課期間'],
+    metadata: { section: '上課期間', answer_html: '<p>原有答案</p>' } }
+  const edit = app.drawer({ ...props, item: original })
+  submit(edit)
+  assert.equal(payload.metadata.section, '上課期間')
+  select(edit, 'course').props.onChange({ target: { value: 'familyski' } })
+  submit(app.drawerAgain({ ...props, item: original }))
+  assert.equal(payload.metadata.section, '親子課程')
+  assert.equal(payload.metadata.answer_html, original.metadata.answer_html)
+  assert.equal(payload.body, original.body)
+  assert.equal(payload.tags[0], '上課期間')
+}
+
+// FAQ tiles show the category readers actually see, while keeping independent tags.
+{
+  const { tile } = harness()
+  const item = { title: '示範問題', content_type: 'faq', location_key: 'guides.faq', status: 'active' }
+  const renderTile = (fields) => renderToStaticMarkup(tile({
+    item: { ...item, ...fields }, selected: false, onSelect() {}, onEdit() {}, onDelete() {},
+  }))
+
+  const newFaq = renderTile({ metadata: { section: '預訂課程時' }, tags: [] })
+  assert.match(newFaq, /分類：關於課程/)
+
+  const savedTags = ['行前準備', '保留標籤', '親子相關']
+  const movedFaq = renderTile({ metadata: { section: '親子課程' }, tags: savedTags })
+  assert.match(movedFaq, /分類：親子相關/)
+  assert.match(movedFaq, />保留標籤</)
+  assert.doesNotMatch(movedFaq, />行前準備<|>親子相關</)
+  assert.deepEqual(savedTags, ['行前準備', '保留標籤', '親子相關'])
+
+  const tagOnly = renderTile({ metadata: {}, tags: ['上課期間', '雪具自備'] })
+  assert.match(tagOnly, /分類：關於課程/)
+  assert.match(tagOnly, />雪具自備</)
+  assert.doesNotMatch(tagOnly, />上課期間</)
+
+  const unclassified = renderTile({ metadata: {}, tags: [] })
+  assert.match(unclassified, /分類：未分類/)
+  const emptySection = renderTile({ metadata: { section: '' }, tags: ['行前準備', '保留標籤'] })
+  assert.match(emptySection, /分類：未分類/)
+  assert.match(emptySection, />保留標籤</)
+  assert.doesNotMatch(emptySection, />行前準備</)
+
+  const article = renderTile({ location_key: 'guides.articles', content_type: 'article', tags: savedTags })
+  assert.doesNotMatch(article, /分類：/)
+  assert.match(article, />行前準備</)
+  assert.match(article, />親子相關</)
+  assert.match(article, />保留標籤</)
+  const gallery = renderTile({ location_key: 'photography.gallery', content_type: 'media', tags: savedTags })
+  assert.doesNotMatch(gallery, /分類：|保留標籤/)
+}

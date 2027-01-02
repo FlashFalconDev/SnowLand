@@ -1,11 +1,12 @@
 import React, { useContext, useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import SiteLink, { SiteBasePathContext } from '../../components/site/SiteLink';
+import { SiteBasePathContext } from '../../components/site/SiteLink';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
 import { useSiteContent } from '../../hooks/useSiteContent';
 import { useSiteLocale } from '../../contexts/SiteLocale';
 import { prepareGuideArticleHtml } from '../../utils/guideArticleHtml';
+import { FAQ_CATEGORIES, FAQ_LOCATION, faqSectionTitle } from '../../utils/faqCategories';
 
 function FaqPage() {
   const { t } = useSiteLocale();
@@ -13,9 +14,9 @@ function FaqPage() {
   const { category } = useParams();
   const navigate = useNavigate();
   const [openItem, setOpenItem] = useState(null);
-  const { items: faqItems, isLoading, error } = useSiteContent('guides.faq');
+  const { items: faqItems, isLoading, error } = useSiteContent(FAQ_LOCATION);
   const faqSections = faqItems.reduce((sections, item) => {
-    const title = item.metadata?.section ?? item.tags?.[0] ?? '其他問題';
+    const title = faqSectionTitle(item);
     let section = sections.find((entry) => entry.title === title);
     if (!section) {
       section = { title, items: [] };
@@ -27,49 +28,12 @@ function FaqPage() {
     });
     return sections;
   }, []);
-  const categoryLabels = ["關於課程", "行前準備", "雪場選擇", "親子相關"];
-  const categorySlugMap = {
-    "關於課程": "course",
-    行前準備: "preparation",
-    雪場選擇: "skiresort",
-    親子相關: "familyski",
-  };
-  const slugCategoryMap = {
-    course: "關於課程",
-    preparation: "行前準備",
-    skiresort: "雪場選擇",
-    familyski: "親子相關",
-  };
-  const categoryToSectionTitle = {
-    關於課程: "預訂課程時",
-    行前準備: "行前準備",
-    雪場選擇: "雪場選擇",
-    親子相關: "親子課程",
-  };
-  const sectionTitleToCategory = {
-    "預訂課程時": "關於課程",
-    行前準備: "行前準備",
-    雪場選擇: "雪場選擇",
-    上課期間: "親子相關",
-    親子課程: "親子相關",
-  };
-  const [activeCategory, setActiveCategory] = useState(categoryLabels[0]);
+  const activeCategory = FAQ_CATEGORIES.find(({ slug }) => slug === category) ?? FAQ_CATEGORIES[0];
+  const filteredSections = faqSections.filter(({ title }) => activeCategory.sections.includes(title));
 
   useEffect(() => {
-    if (!category) return;
-    const matchedCategory = slugCategoryMap[category];
-    if (matchedCategory && matchedCategory !== activeCategory) {
-      setActiveCategory(matchedCategory);
-      setOpenItem(null);
-    }
-  }, [category, activeCategory]);
-  const activeSectionTitle = categoryToSectionTitle[activeCategory] ?? activeCategory;
-  const filteredSections = faqSections.filter((section) => {
-    if (activeCategory === "關於課程") {
-      return section.title === "預訂課程時" || section.title === "上課期間";
-    }
-    return section.title === activeSectionTitle;
-  });
+    setOpenItem(null);
+  }, [activeCategory]);
 
   const toggleItem = (id) => {
     setOpenItem((prev) => (prev === id ? null : id));
@@ -101,19 +65,15 @@ function FaqPage() {
         <section className="max-w-5xl mx-auto px-6 mt-12 space-y-12">
           <div className="border-b border-[#e2e8f0]">
             <div className="flex flex-wrap items-center justify-center gap-12 md:gap-16 text-base md:text-lg font-semibold text-[#6b7280] font-display">
-              {categoryLabels.map((label, index) => {
-                const isActive = label === activeCategory;
+              {FAQ_CATEGORIES.map(({ slug, label }) => {
+                const isActive = slug === activeCategory.slug;
                 return (
                   <button
                     key={label}
                     type="button"
                     onClick={() => {
-                      setActiveCategory(label);
                       setOpenItem(null);
-                      const slug = categorySlugMap[label];
-                      if (slug) {
-                        navigate(`${basePath}/faq/${slug}`);
-                      }
+                      navigate(`${basePath}/faq/${slug}`);
                     }}
                     className={`relative pb-4 transition-colors duration-200 group ${
                       isActive ? "text-[#111827]" : "hover:text-[#2b5f8f]"
@@ -142,18 +102,8 @@ function FaqPage() {
               filteredSections.length > 1
                 ? filteredSections.findIndex((entry) => entry.title === section.title) + 1
                 : 1;
-            const categoryLabel = sectionTitleToCategory[section.title] ?? section.title;
             return (
             <div key={section.title} className="space-y-6">
-              {section.title !== "預訂課程時" &&
-                section.title !== "上課期間" &&
-                section.title !== "行前準備" &&
-                section.title !== "雪場選擇" &&
-                section.title !== "親子課程" && (
-                <p className="text-base md:text-lg font-semibold text-[#6b7280] font-display">
-                  {t(categoryLabel)}
-                </p>
-              )}
               <h2 className="text-2xl font-semibold text-[#1f2937] font-display">
                 {t(section.title)}
               </h2>
