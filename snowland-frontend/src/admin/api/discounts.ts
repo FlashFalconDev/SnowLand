@@ -31,6 +31,7 @@ export interface DiscountCode {
   start_at: string | null
   end_at: string | null
   lesson_date_ranges?: LessonDateRange[] | null
+  hny_order_lesson_dates?: boolean
   is_active: boolean
   created_at: string
   updated_at: string

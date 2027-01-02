@@ -79,7 +79,10 @@ from .designated_coach_transfer import (
     CoachTransferPlanner, TRANSFER_UNAVAILABLE, apply_coach_transfers, lock_and_plan_transfers,
 )
 from .discount_usage import rebuild_discount_usage, record_checkout_discount_usage
-from .discount_dates import discount_date_error, lesson_dates_are_eligible
+from .discount_dates import (
+    HNY_BOOKING_DEADLINE, HNY_ORDER_DATE_RANGES, any_lesson_date_is_eligible, discount_date_error,
+    hny_order_date_notice, lesson_dates_are_eligible, uses_hny_order_lesson_dates,
+)
 from .media_files import course_media_url, private_file_response
 from .insurance_identity import (
     ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions,
@@ -762,11 +765,14 @@ def allocate_discount_amount(amount, eligible_indices, remaining_by_index, *, fi
 
 def evaluate_discount_rule(
     rule, cart_items, remaining_by_index, subtotal, is_new_customer, *,
-    has_qualifying_course_discount, remaining_course_fees=None, locale=None,
+    has_qualifying_course_discount, remaining_course_fees=None, locale=None, hny_order_dates=False,
 ):
-    is_active, reason = discount_rule_is_active(rule, timezone.now())
+    now = timezone.now()
+    is_active, reason = discount_rule_is_active(rule, now)
     if not is_active:
         return None, reason
+    if hny_order_dates and now >= HNY_BOOKING_DEADLINE:
+        return None, '折扣已過期'
 
     if rule.min_order_amount and subtotal < rule.min_order_amount:
         return None, f'訂單需滿 NT$ {rule.min_order_amount}'
@@ -783,7 +789,24 @@ def evaluate_discount_rule(
         return None, scope_reason or '此折扣不適用於目前購物車'
 
     ranges = rule.lesson_date_ranges
-    if not lesson_dates_are_eligible(ranges, (
+    notice = ''
+    if hny_order_dates:
+        if not ranges:
+            return None, {  # Missing ranges must not make an enabled campaign unrestricted.
+                'en': 'Eligible lesson dates are unavailable for this offer.',
+                'ja': 'この特典の対象日を確認できません。',
+            }.get(locale, '目前無法確認此優惠的上課日期')
+        # Each cart item creates its own payable order, including in advanced scheduling.
+        matching_indices = [
+            index for index in eligible_indices
+            if any_lesson_date_is_eligible(ranges, cart_items[index]['lesson_dates'])
+        ]
+        if not matching_indices:
+            return None, discount_date_error(ranges, locale, any_order_lesson=True)
+        if len(matching_indices) != len(eligible_indices):
+            notice = hny_order_date_notice(locale)
+        eligible_indices = matching_indices
+    elif not lesson_dates_are_eligible(ranges, (
         day for index in eligible_indices for day in cart_items[index]['lesson_dates']
     )):
         return None, discount_date_error(ranges, locale)
@@ -801,6 +824,12 @@ def evaluate_discount_rule(
         remaining_by_index = {
             index: min(remaining_course_fees[index], remaining_by_index[index]) for index in eligible_indices
         }
+    if hny_order_dates:
+        # Round per payable order and retain the existing cap across the checkout.
+        remaining_by_index = {
+            index: min(remaining_by_index[index], calculate_discount_amount(rule, discount_basis[index]))
+            for index in eligible_indices
+        }
     allocations = allocate_discount_amount(amount, eligible_indices, remaining_by_index, fill_remainder=course_fee_only)
     allocated_amount = sum(allocations.values())
     if allocated_amount <= 0:
@@ -817,6 +846,7 @@ def evaluate_discount_rule(
         'amount_apply_mode': getattr(rule, 'amount_apply_mode', DiscountCode.AMOUNT_APPLY_MODE_ORDER),
         'can_combine': rule.can_combine,
         'allocations': allocations,
+        **({HNY_ORDER_DATE_RANGES: ranges, 'order_date_notice': notice} if hny_order_dates else {}),
     }, ''
 
 
@@ -853,7 +883,7 @@ def calculate_cart_discount_summary(
     manual_error = ''
     is_new_customer = not assume_returning_customer and is_new_customer_for_discount(tenant_client, user, contact_info)
     manual_code = normalize_discount_code(discount_code)
-    course_basis, qualifying_codes = booking_discount_settings(tenant_client)
+    discount_settings = booking_discount_settings(tenant_client)
     has_qualifying_course_discount = False
 
     rules = deque()
@@ -897,7 +927,8 @@ def calculate_cart_discount_summary(
             continue
 
         is_course_scope = rule.apply_scope == DiscountCode.APPLY_SCOPE_SKI
-        course_fee_only = is_course_scope and course_basis == 'course_fee_only'
+        hny_order_dates = uses_hny_order_lesson_dates(rule, discount_settings.hny_order_lesson_dates)
+        course_fee_only = is_course_scope and (hny_order_dates or discount_settings.course_basis == 'course_fee_only')
         result, reason = evaluate_discount_rule(
             rule,
             cart_items,
@@ -907,6 +938,7 @@ def calculate_cart_discount_summary(
             has_qualifying_course_discount=has_qualifying_course_discount,
             remaining_course_fees=remaining_course_fees if course_fee_only else None,
             locale=locale,
+            hny_order_dates=hny_order_dates,
         )
         if not result:
             if is_manual_rule:
@@ -919,7 +951,7 @@ def calculate_cart_discount_summary(
             if is_course_scope:
                 course_amount = min(remaining_course_fees[index], amount)
                 remaining_course_fees[index] -= course_amount
-                if course_amount and normalize_discount_code(rule.code) in qualifying_codes:
+                if course_amount and normalize_discount_code(rule.code) in discount_settings.photo_bundle_codes:
                     has_qualifying_course_discount = True
                 if course_fee_only:
                     item_course_discounts[index] += course_amount
@@ -953,6 +985,7 @@ def calculate_cart_discount_summary(
         'applied_discounts': public_discounts,
         'applied_discount_details': applied_discounts,
         'discount_code_error': manual_error,
+        'order_date_notice': next((result['order_date_notice'] for result in applied_discounts if result.get('order_date_notice')), ''),
         'is_new_customer': is_new_customer,
     }
 
@@ -2663,6 +2696,7 @@ class DiscountPreviewAPI(APIView):
                 'loyalty': loyalty,
                 'applied_discounts': summary['applied_discounts'],
                 'discount_code_error': summary['discount_code_error'],
+                **({'order_date_notice': summary['order_date_notice']} if summary.get('order_date_notice') else {}),
                 'is_new_customer': summary['is_new_customer'],
             }, status=status.HTTP_200_OK)
 
@@ -3173,7 +3207,7 @@ class CreateReservationAPI(APIView):
     def _transfer_conflict():
         return Response({'code': 'coach_occupied', 'message': TRANSFER_UNAVAILABLE}, status=409)
 
-    def _create_order_group(self,user,item,tenant_client,contact_info=None):
+    def _create_order_group(self, user, item, tenant_client, contact_info=None, *, applied_discounts=()):
         from .models import ReservationGroup
         # 絕對不能 client=NULL — 否則後台 filter(client=tenant) 撈不到,訂單會消失
         if tenant_client is None:
@@ -3218,12 +3252,14 @@ class CreateReservationAPI(APIView):
             campus.resorts.add(resort)
         else:
             raise ValueError('請先選擇校區')
+        hny_ranges = next((discount[HNY_ORDER_DATE_RANGES] for discount in applied_discounts
+                           if HNY_ORDER_DATE_RANGES in discount), None)
         group = ReservationGroup.objects.create(
             client=tenant_client,
             campus=campus,
             user=user,
             name=group_name,
-            booking_contact=contact_info,
+            booking_contact={**contact_info, HNY_ORDER_DATE_RANGES: hny_ranges} if hny_ranges else contact_info,
             marketing_source='員工訂課連結' if staff_link else contact_info.get('referral_source', ''),
             marketing_source_detail=staff_link.title if staff_link else contact_info.get('referral_source_detail', ''),
             referral_user=staff_link.created_by if staff_link else None,
@@ -3246,7 +3282,7 @@ class CreateReservationAPI(APIView):
         lesson_fee_snapshots=None,
     ):
         """創建單個預約組及其相關記錄"""
-        group=self._create_order_group(user,item,tenant_client,contact_info)
+        group = self._create_order_group(user, item, tenant_client, contact_info, applied_discounts=applied_discounts or ())
 
         # 創建 Reservation
         reservation = self._create_reservation(
@@ -4919,13 +4955,15 @@ class SuperScheduleAPI(APIView):
                 courses = item.get('courses') or []
                 if not isinstance(courses,list) or not courses or any(not isinstance(course,dict) for course in courses):
                     raise ValueError('請至少選擇一堂有效課程')
-                group=CreateReservationAPI()._create_order_group(request_user,item,tenant_client,contact_info)
-                created_groups.append(group)
                 item_discount_amount = item_discounts[item_index] if item_index < len(item_discounts) else 0
                 item_applied_discounts = [
                     discount for discount in applied_discount_details
                     if discount.get('allocations', {}).get(item_index, 0) > 0
                 ]
+                group = CreateReservationAPI()._create_order_group(
+                    request_user, item, tenant_client, contact_info, applied_discounts=item_applied_discounts,
+                )
+                created_groups.append(group)
                 reward = reward_allocations[item_index] if reward_allocations else {}
                 if reward.get('discount'):
                     item_discount_amount += reward['discount']

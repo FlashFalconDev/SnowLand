@@ -16,7 +16,7 @@ from rest_framework.exceptions import PermissionDenied
 from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, DiscountCode, SeasonSetting
-from booking.discount_dates import lesson_dates_are_eligible
+from booking.discount_dates import HNY_CODE, HNY_ORDER_DATE_RANGES, any_lesson_date_is_eligible, lesson_dates_are_eligible
 from Resorts.models import EquipmentPricingTier, ResortFee
 from booking.assessment import UNSUBMITTED_COACH_DRAFT
 from booking.capacity import Slot, booking_slot, reschedule_capacity_conflicts
@@ -1295,6 +1295,25 @@ def amendment_closure_warnings(group, items):
     return list(dict.fromkeys(warnings))
 
 
+def hny_amendment_loses_eligibility(group, items, ranges):
+    reservations = group.reservations.live().exclude(status__in=('cancelled', 'deleted'))
+    discounted_ski = [
+        pk for pk, codes in reservations.values_list('pk', 'discount_code')
+        if HNY_CODE in codes.upper().split(', ')
+    ]
+    dates_after_edit = {
+        item['reservation_id']: [course['date'] for course in item['courses']]
+        for item in items if item['reservation_id'] in discounted_ski
+    }
+    old_dates = []
+    revised_dates = [day for days in dates_after_edit.values() for day in days]
+    for pk, day in Booking.objects.live().filter(reservation_id__in=discounted_ski).values_list('reservation_id', 'date'):
+        old_dates.append(day)
+        if pk not in dates_after_edit:
+            revised_dates.append(day)
+    return any_lesson_date_is_eligible(ranges, old_dates) and not any_lesson_date_is_eligible(ranges, revised_dates)
+
+
 def amendment_discount_date_warnings(group, items):
     from django.db.models.functions import Upper
     from booking.models import OrderLoyalty
@@ -1315,8 +1334,11 @@ def amendment_discount_date_warnings(group, items):
     rules = dict(DiscountCode.objects.filter(client=group.client, lesson_date_ranges__isnull=False)
                  .annotate(normalized_code=Upper('code')).filter(normalized_code__in=codes)
                  .values_list('normalized_code', 'lesson_date_ranges'))
-    if not any(rules.values()):
+    # Only orders that actually used the new policy carry its original date ranges.
+    hny_ranges = (group.booking_contact or {}).get(HNY_ORDER_DATE_RANGES)
+    if not any(rules.values()) and not hny_ranges:
         return []
+    hny_lost = hny_ranges and HNY_CODE in codes and hny_amendment_loses_eligibility(group, items, hny_ranges)
 
     original_dates = dict(Booking.objects.live().filter(reservation_id__in=discounted).values_list('pk', 'date'))
     warnings = []
@@ -1326,8 +1348,13 @@ def amendment_discount_date_warnings(group, items):
         changed_dates = {
             course['date'] for course in item['courses'] if course['date'] != original_dates.get(course['booking_id'])
         }
-        affected_codes = [code for code in codes_by_item.get(pk, [])
-                          if not lesson_dates_are_eligible(rules.get(code), changed_dates)]
+        affected_codes = []
+        for code in codes_by_item.get(pk, []):
+            if code == HNY_CODE and hny_ranges:
+                if hny_lost:
+                    affected_codes.append(code)
+            elif not lesson_dates_are_eligible(rules.get(code), changed_dates):
+                affected_codes.append(code)
         if affected_codes:
             _, name, amount = discounted[pk]
             warning = {
