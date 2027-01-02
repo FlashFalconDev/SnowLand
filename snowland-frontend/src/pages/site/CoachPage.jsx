@@ -5,7 +5,10 @@ import { Link as RouterLink, useParams } from 'react-router-dom';
 import SiteLink from '../../components/site/SiteLink';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import SiteImage from '../../components/site/SiteImage';
 import { fetchWebsiteCoaches, websiteCoachDetail } from '../../api/websiteCoaches';
+
+const prefersReducedMotion = () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
 const CashFadeIn = forwardRef(function CashFadeIn(
   { as: Tag = "div", className = "", delay = 0, style, children, ...props },
@@ -29,7 +32,7 @@ const CashFadeIn = forwardRef(function CashFadeIn(
         observer.unobserve(node);
       },
       {
-        threshold: 0.15,
+        threshold: 0,
         rootMargin: "0px 0px -8% 0px",
       }
     );
@@ -58,7 +61,7 @@ const CashFadeIn = forwardRef(function CashFadeIn(
   return (
     <Component
       ref={setRefs}
-      className={`opacity-0 transition-opacity duration-700 ease-out motion-reduce:opacity-100 motion-reduce:transition-none ${
+      className={`opacity-0 transition-opacity duration-700 ease-out motion-reduce:opacity-100 motion-reduce:transition-none focus-within:opacity-100 ${
         isVisible ? "opacity-100" : ""
       } ${className}`}
       style={{ transitionDelay: `${delay}ms`, ...style }}
@@ -130,6 +133,7 @@ const CashScrollFade = forwardRef(function CashScrollFade(
 });
 
 function CashPhotoCarousel({ images, mediaSurfaceClass, mediaShadowClass, label }) {
+  const {t} = useSiteLocale();
   const carouselRef = useRef(null);
   const slideRefs = useRef([]);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -183,9 +187,10 @@ function CashPhotoCarousel({ images, mediaSurfaceClass, mediaShadowClass, label 
   }, [images.length]);
 
   useEffect(() => {
-    if (images.length < 2) return;
+    if (images.length < 2 || prefersReducedMotion()) return;
 
     const timer = window.setInterval(() => {
+      if (prefersReducedMotion()) return;
       const node = carouselRef.current;
       if (!node) return;
       const nextIndex = (activeIndex + 1) % images.length;
@@ -194,7 +199,7 @@ function CashPhotoCarousel({ images, mediaSurfaceClass, mediaShadowClass, label 
 
       node.scrollTo({
         left: slide.offsetLeft,
-        behavior: "smooth",
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
       });
       setActiveIndex(nextIndex);
 
@@ -218,7 +223,7 @@ function CashPhotoCarousel({ images, mediaSurfaceClass, mediaShadowClass, label 
 
     node.scrollTo({
       left: slide.offsetLeft,
-      behavior: "smooth",
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
     });
     setActiveIndex(nextIndex);
 
@@ -252,7 +257,7 @@ function CashPhotoCarousel({ images, mediaSurfaceClass, mediaShadowClass, label 
       >
         <div
           ref={carouselRef}
-          className="flex overflow-x-auto snap-x snap-mandatory scroll-smooth hide-scrollbar"
+          className="flex overflow-x-auto snap-x snap-mandatory scroll-smooth motion-reduce:scroll-auto hide-scrollbar"
         >
           {images.map((image, imageIndex) => (
             <figure
@@ -262,9 +267,10 @@ function CashPhotoCarousel({ images, mediaSurfaceClass, mediaShadowClass, label 
               }}
               className="flex w-full shrink-0 snap-start overflow-hidden aspect-[495/400]"
             >
-              <img loading="lazy" decoding="async"
+              <SiteImage loading="lazy" decoding="async"
                 src={image.src}
                 alt={image.alt}
+                fallbackLabel={t("教練照片準備中")}
                 className="block h-full w-full object-cover"
                 style={image.objectPosition ? { objectPosition: image.objectPosition } : undefined}
               />
@@ -308,10 +314,13 @@ function CoachPage() {
   const coachLanguages = coach?.languages
     ? coach.languages.split("/").map((language) => language.trim()).filter(Boolean)
     : [];
-  const coachExperienceSection = coach?.sections.find((section) => section.title === "個人經歷") ?? null;
-  const coachTeachingSection = coach?.sections.find((section) => section.title === "教學理念") ?? null;
-  const coachIntroSection = coach?.sections.find((section) => section.title === "自我介紹") ?? null;
-  const coachSkiExperienceSection = coach?.sections.find((section) => section.title === "滑雪經驗") ?? null;
+  const coachSections = coach?.sections.filter(section =>
+    section.lines.some(line => line.trim()) || section.media?.length || section.lead?.trim()
+  ) ?? [];
+  const coachExperienceSection = coachSections.find((section) => section.title === "個人經歷") ?? null;
+  const coachTeachingSection = coachSections.find((section) => section.title === "教學理念") ?? null;
+  const coachIntroSection = coachSections.find((section) => section.title === "自我介紹") ?? null;
+  const coachSkiExperienceSection = coachSections.find((section) => section.title === "滑雪經驗") ?? null;
   const coachRenderedSectionTitles = new Set([
     "個人經歷",
     "教學理念",
@@ -320,7 +329,7 @@ function CoachPage() {
     "滑雪經驗",
     "滑雪證照",
   ]);
-  const coachExtraSections = coach?.sections.filter((section) => !coachRenderedSectionTitles.has(section.title)) ?? [];
+  const coachExtraSections = coachSections.filter((section) => !coachRenderedSectionTitles.has(section.title));
   const coachSplitTeachingCards = Boolean(coach?.splitTeachingCards);
   const coachCertificateSection = (() => {
     const professionalSection = coach?.sections.find((section) => section.title === "專業證照") ?? null;
@@ -341,15 +350,15 @@ function CoachPage() {
     ? [coachExperienceSection].filter(Boolean)
     : isCashLikeCoach
       ? [coachExperienceSection].filter(Boolean)
-      : coach?.sections.slice(0, 2) ?? [];
+      : coachSections.slice(0, 2);
   const heroAbilityTags = coachAbilityTags;
   const cashVideos = coachVideos;
   const cashStudentReviews = coachReviews;
   const cashVideoCarouselRef = useRef(null);
   const cashVideoSlideRefs = useRef([]);
-  const cashCoachStackSectionRef = useRef(null);
+  const cashVideoTargetRef = useRef(null);
   const cashReviewPreviewRefs = useRef({});
-  const [cashVideoActiveIndex, setCashVideoActiveIndex] = useState(0);
+  const [cashVideoScrollEdges, setCashVideoScrollEdges] = useState({ atStart: true, atEnd: true });
   const [cashVideoScrollProgress, setCashVideoScrollProgress] = useState(0);
   const [selectedCashReview, setSelectedCashReview] = useState(null);
   const [selectedCashReviewPhoto, setSelectedCashReviewPhoto] = useState(null);
@@ -504,7 +513,7 @@ function CoachPage() {
     id,
     title: coachTeachingSection.title,
     type: "teaching",
-    lead: coachTeachingSection.lead || "",
+    lead: id === "teaching" ? coachTeachingSection.lead || "" : "",
     bgClass: "bg-[#dbe2f0]",
     textClass: "text-[#2b5f8f]",
     bodyClass: "text-[#2b5f8f]",
@@ -512,7 +521,7 @@ function CoachPage() {
     mediaBorderClass: "border-[#d8e0ee]",
     mediaSurfaceClass: "bg-[#eef3fb]",
     mediaShadowClass: "shadow-[0_14px_32px_rgba(15,23,42,0.08)]",
-    media: [],
+    media: id === "teaching" ? coachTeachingSection.media : [],
     lines,
   });
   const coachTeachingCards = coachTeachingSection
@@ -586,40 +595,18 @@ function CoachPage() {
 
   const renderStackCardMedia = (card) => {
     if (!card.media.length) return null;
-    if (card.id === "intro" || card.id === "ski-experience" || card.type === "extra" || card.type === "ski-experience") {
-      return (
-        <CashPhotoCarousel
-          images={card.media}
-          mediaSurfaceClass={card.mediaSurfaceClass}
-          mediaShadowClass={card.mediaShadowClass}
-          label={t('{title} 照片，按 Enter 或空白鍵切換',{title:t(card.title)})}
-        />
-      );
-    }
-
     return (
-      <div className="space-y-3">
-        <div
-          className="flex gap-4 overflow-x-auto snap-x snap-mandatory scroll-smooth hide-scrollbar pb-2 touch-pan-x lg:flex-col lg:overflow-visible lg:snap-none lg:pb-0"
-        >
-          {card.media.map((image, imageIndex) => (
-            <figure
-              key={`${card.id}-media-${imageIndex}`}
-              className="shrink-0 w-[220px] sm:w-[260px] lg:w-[280px] lg:shrink lg:snap-none"
-            >
-              <img loading="lazy" decoding="async"
-                src={image.src}
-                alt={image.alt}
-                className="block w-full h-auto object-contain"
-              />
-            </figure>
-          ))}
-        </div>
-      </div>
+      <CashPhotoCarousel
+        images={card.media}
+        mediaSurfaceClass={card.mediaSurfaceClass}
+        mediaShadowClass={card.mediaShadowClass}
+        label={t('{title} 照片，按 Enter 或空白鍵切換',{title:t(card.title)})}
+      />
     );
   };
 
   useEffect(() => {
+    cashVideoTargetRef.current = null;
     if (!isCashLikeCoach) return;
 
     const node = cashVideoCarouselRef.current;
@@ -630,27 +617,22 @@ function CoachPage() {
 
     const updateCarouselState = () => {
       rafId = 0;
-      const slides = cashVideoSlideRefs.current;
       const maxScrollLeft = Math.max(node.scrollWidth - node.clientWidth, 0);
       const nextProgress = maxScrollLeft > 0 ? node.scrollLeft / maxScrollLeft : 1;
-      const centerPoint = node.scrollLeft + node.clientWidth / 2;
-      let nextIndex = 0;
-
-      slides.forEach((slide, index) => {
-        if (!slide) return;
-        const slideStart = slide.offsetLeft;
-        const slideEnd = slideStart + slide.offsetWidth;
-        if (centerPoint >= slideStart && centerPoint < slideEnd) {
-          nextIndex = index;
-        }
-      });
-
+      if (cashVideoTargetRef.current !== null && Math.abs(node.scrollLeft - cashVideoTargetRef.current) <= 1) {
+        cashVideoTargetRef.current = null;
+      }
+      const edgeLeft = cashVideoTargetRef.current ?? node.scrollLeft;
+      const atStart = edgeLeft <= 1;
+      const atEnd = edgeLeft >= maxScrollLeft - 1;
       const clampedProgress = Math.min(1, Math.max(0, nextProgress));
 
       setCashVideoScrollProgress((current) =>
         Math.abs(current - clampedProgress) < 0.002 ? current : clampedProgress
       );
-      setCashVideoActiveIndex((current) => (current === nextIndex ? current : nextIndex));
+      setCashVideoScrollEdges((current) =>
+        current.atStart === atStart && current.atEnd === atEnd ? current : { atStart, atEnd }
+      );
     };
 
     const requestUpdate = () => {
@@ -658,39 +640,50 @@ function CoachPage() {
       rafId = window.requestAnimationFrame(updateCarouselState);
     };
 
+    const rebase = () => {
+      cashVideoTargetRef.current = null;
+      requestUpdate();
+    };
+    const motionPreference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    const rebaseEvents = ["scrollend", "wheel", "pointerdown", "touchmove", "keydown"];
     requestUpdate();
     node.addEventListener("scroll", requestUpdate, { passive: true });
-    node.addEventListener("touchmove", requestUpdate, { passive: true });
-    window.addEventListener("resize", requestUpdate);
+    rebaseEvents.forEach((event) => node.addEventListener(event, rebase, { passive: true }));
+    window.addEventListener("resize", rebase);
+    motionPreference?.addEventListener("change", rebase);
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       node.removeEventListener("scroll", requestUpdate);
-      node.removeEventListener("touchmove", requestUpdate);
-      window.removeEventListener("resize", requestUpdate);
+      rebaseEvents.forEach((event) => node.removeEventListener(event, rebase));
+      window.removeEventListener("resize", rebase);
+      motionPreference?.removeEventListener("change", rebase);
     };
-  }, [cashVideoSlides.length, isCashLikeCoach]);
+  }, [slug, coach, cashVideoSlides.length, isCashLikeCoach]);
 
   const scrollCashVideoCarousel = (direction) => {
     const node = cashVideoCarouselRef.current;
     if (!node) return;
 
-    const nextIndex = Math.max(
-      0,
-      Math.min(cashVideoActiveIndex + direction, cashVideoSlides.length - 1)
-    );
-    const slide = cashVideoSlideRefs.current[nextIndex];
-    if (!slide) return;
     const maxScrollLeft = Math.max(node.scrollWidth - node.clientWidth, 0);
-    const targetProgress = maxScrollLeft > 0 ? slide.offsetLeft / maxScrollLeft : 1;
-    const clampedProgress = Math.min(1, Math.max(0, targetProgress));
-
-    node.scrollTo({
-      left: slide.offsetLeft,
-      behavior: "smooth",
+    const currentLeft = node.scrollLeft;
+    const viewportLeft = node.getBoundingClientRect().left + node.clientLeft;
+    const positions = cashVideoSlideRefs.current.filter(Boolean).map((slide) => {
+      const left = slide.getBoundingClientRect().left - viewportLeft + currentLeft;
+      return Math.min(maxScrollLeft, Math.max(0, left));
     });
-    setCashVideoActiveIndex(nextIndex);
-    setCashVideoScrollProgress(clampedProgress);
+    // Rapid clicks advance from the last command while native scrolling catches up.
+    const fromLeft = cashVideoTargetRef.current ?? currentLeft;
+    const targetLeft = direction < 0
+      ? positions.reverse().find((left) => left < fromLeft - 1) ?? 0
+      : positions.find((left) => left > fromLeft + 1) ?? maxScrollLeft;
+
+    cashVideoTargetRef.current = targetLeft;
+    setCashVideoScrollEdges({ atStart: targetLeft <= 1, atEnd: targetLeft >= maxScrollLeft - 1 });
+    node.scrollTo({
+      left: targetLeft,
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+    });
   };
 
   const groupTeachingQuoteBlocks = (lines) => {
@@ -936,7 +929,7 @@ function CoachPage() {
   const mainClassName = "pt-28 pb-0 flex-1 w-full";
 
   return (
-    <div className="min-h-screen bg-[#f6f8fb] flex flex-col">
+    <div className="coach-detail-page min-h-screen bg-[#f6f8fb] flex flex-col">
       <SiteHeader forceTransparent forceDarkText forceLogoColor />
       <main className={mainClassName}>
         {isCashLikeCoach ? (
@@ -962,13 +955,14 @@ function CoachPage() {
                   <CashFadeIn
                     as="figure"
                     delay={40}
-                    className="overflow-hidden rounded-sm bg-[#e2e8f0] lg:sticky lg:top-24 lg:h-[calc(100svh-12rem)] lg:w-fit lg:max-w-full lg:self-start"
+                    className="overflow-hidden rounded-sm bg-[#e2e8f0] motion-safe:lg:sticky lg:top-24 lg:h-[calc(100svh-12rem)] lg:w-fit lg:max-w-full lg:self-start"
                   >
-                    {coachDetailImage ? <img loading="lazy" decoding="async"
+                    <SiteImage loading="lazy" decoding="async"
                       src={coachDetailImage}
                       alt={coach.name}
                       className="block h-auto w-full object-cover object-top lg:h-full lg:w-auto lg:max-w-none lg:object-contain"
-                    /> : <div role="img" aria-label={t("尚未提供教練照片")} className="flex min-h-64 items-center justify-center px-8 text-[#475569]">{t("教練照片準備中")}</div>}
+                      fallback={<div role="img" aria-label={t("尚未提供教練照片")} className="flex min-h-64 items-center justify-center px-8 text-[#475569]">{t("教練照片準備中")}</div>}
+                    />
                   </CashFadeIn>
 
                   <CashFadeIn as="div" delay={120} className="space-y-8 text-center lg:pt-10">
@@ -977,7 +971,7 @@ function CoachPage() {
                         {coach.name}
                       </CashFadeIn>
                       {coach.cardBio && <p className={cashBodyClass}>{coach.cardBio}</p>}
-                      {!coach.sections.some(section => !['專業證照', '滑雪證照'].includes(section.title)) && <p className="text-sm text-[#6b7280]">{t("詳細介紹整理中，課程資訊請以預約頁為準。")}</p>}
+                      {!coachSections.some(section => !['專業證照', '滑雪證照'].includes(section.title)) && <p className="text-sm text-[#6b7280]">{t("詳細介紹整理中，課程資訊請以預約頁為準。")}</p>}
                       <CashFadeIn
                         as="p"
                         delay={240}
@@ -1053,7 +1047,7 @@ function CoachPage() {
                           section.title === "個人經歷" ? "text-left" : "text-center"
                         }`}
                       >
-                        <h3 className={cashHeadingClass}>{t(section.title)}</h3>
+                        {section.title.trim() && <h3 className={cashHeadingClass}>{t(section.title)}</h3>}
                         {sectionHasBullets || section.title === "個人經歷" ? (
                           <ul className="space-y-3 pl-5 text-left list-disc">
                             {section.lines.map((line, lineIndex) => (
@@ -1093,6 +1087,7 @@ function CoachPage() {
                               ) : null}
                             </div>
 
+                            {renderStackCardMedia(cashTeachingCard)}
                             <div className="space-y-5 pt-2">
                               {renderTeachingQuoteSection(
                                 { title: cashTeachingCard.title, lines: cashTeachingCard.lines },
@@ -1108,7 +1103,7 @@ function CoachPage() {
               </div>
             </section>
 
-            <section className="max-w-6xl mx-auto px-6 md:px-10 py-14 md:py-16 border-t border-[#d7dde3]">
+            {(cashCertificateSection || heroAbilityTags?.snowboard?.length > 0 || heroAbilityTags?.ski?.length > 0) && <section className="max-w-6xl mx-auto px-6 md:px-10 py-14 md:py-16 border-t border-[#d7dde3]">
               <div
                 className={`grid gap-10 ${
                   heroAbilityTags?.snowboard?.length || heroAbilityTags?.ski?.length
@@ -1194,25 +1189,14 @@ function CoachPage() {
                   ) : null}
                 </div>
               </div>
-            </section>
+            </section>}
 
             {cashCoachStackCardsBelowHero.length > 0 ? (
               <section
-                ref={cashCoachStackSectionRef}
                 className="w-full pt-0 pb-14 md:pb-16 space-y-4 lg:space-y-0"
               >
                 {cashCoachStackCardsBelowHero.map((card, index) => {
-                  const renderCard = index === 1
-                    ? {
-                        ...card,
-                        type: "ski-experience",
-                        bgClass: "bg-[#dbe2f0]",
-                        borderClass: "border-[#cfd8e8]",
-                        mediaBorderClass: "border-[#cfd8e8]",
-                        mediaSurfaceClass: "bg-inherit",
-                        mediaShadowClass: "shadow-[0_14px_32px_rgba(15,23,42,0.08)]",
-                      }
-                    : card;
+                  const renderCard = card;
                   const isIntroCard = renderCard.type === "intro";
 
                   return (
@@ -1220,8 +1204,7 @@ function CoachPage() {
                       as="article"
                       key={renderCard.id}
                       delay={index * 160}
-                      className={`${isIntroCard ? "relative md:sticky md:top-0" : "sticky top-0 md:top-0"} w-full`}
-                      style={{ zIndex: index + 1 }}
+                      className="relative w-full"
                       >
                       <div
                         className={`rounded-sm shadow-[0_20px_50px_rgba(15,23,42,0.08)] ${
@@ -1241,7 +1224,7 @@ function CoachPage() {
                           </div>
 
                           {isIntroCard ? (
-                            <div className="md:hidden sticky top-16 z-20 -mx-6 mt-6 bg-white/95 px-6 py-4 shadow-[0_8px_24px_rgba(15,23,42,0.06)] backdrop-blur">
+                            <div className="md:hidden -mx-6 mt-6 bg-white/95 px-6 py-4 shadow-[0_8px_24px_rgba(15,23,42,0.06)]">
                               <div className="space-y-4">
                                 <div className="space-y-4">
                                   {renderStackCardMedia(renderCard)}
@@ -1271,27 +1254,24 @@ function CoachPage() {
                             ) : null}
 
                             <div className={`${isIntroCard ? "space-y-0 md:space-y-5" : "space-y-4 md:space-y-5"} lg:pt-8`}>
-                              {!isIntroCard ? (
-                                <div className="space-y-4">
-                                  <h3
-                                    className={`${cashHeroTitleClass} ${renderCard.textClass} ${
-                                      renderCard.type === "teaching" ? "text-center" : ""
+                              <div className={`space-y-4 ${isIntroCard ? 'hidden md:block' : ''}`}>
+                                {renderCard.title.trim() && <h3
+                                  className={`${cashHeroTitleClass} ${renderCard.textClass} ${
+                                    renderCard.type === "teaching" ? "text-center" : ""
+                                  }`}
+                                >
+                                  {t(renderCard.title)}
+                                </h3>}
+                                {renderCard.type !== "intro" && renderCard.type !== "ski-experience" && renderCard.lead ? (
+                                  <p
+                                    className={`max-w-xl text-sm md:text-base leading-relaxed ${renderCard.bodyClass} ${
+                                      renderCard.type === "teaching" ? "mx-auto text-center" : ""
                                     }`}
                                   >
-                                    {t(renderCard.title)}
-                                  </h3>
-                                  {renderCard.type !== "intro" && renderCard.type !== "ski-experience" && renderCard.lead ? (
-                                    <p
-                                      className={`max-w-xl text-sm md:text-base leading-relaxed ${renderCard.bodyClass} ${
-                                        renderCard.type === "teaching" ? "mx-auto text-center" : ""
-                                      }`}
-                                    >
-                                      {renderCard.lead}
-                                    </p>
-                                  ) : null}
-                                </div>
-                              ) : null}
-
+                                    {renderCard.lead}
+                                  </p>
+                                ) : null}
+                              </div>
                               {renderCard.type === "teaching" ? (
                                 <div className="space-y-5 pt-4">
                                   {renderTeachingQuoteSection(
@@ -1322,7 +1302,7 @@ function CoachPage() {
                   <button
                     type="button"
                     onClick={() => scrollCashVideoCarousel(-1)}
-                    disabled={cashVideoActiveIndex === 0}
+                    disabled={cashVideoScrollEdges.atStart}
                     aria-label={t("上一部影片")}
                     className="inline-flex min-h-11 min-w-11 items-center justify-center text-[#1f2937] transition-colors hover:text-[#2b5f8f] disabled:cursor-not-allowed disabled:text-[#cbd5e1]"
                   >
@@ -1342,7 +1322,7 @@ function CoachPage() {
                   <button
                     type="button"
                     onClick={() => scrollCashVideoCarousel(1)}
-                    disabled={cashVideoActiveIndex === cashVideoSlides.length - 1}
+                    disabled={cashVideoScrollEdges.atEnd}
                     aria-label={t("下一部影片")}
                     className="inline-flex min-h-11 min-w-11 items-center justify-center text-[#1f2937] transition-colors hover:text-[#2b5f8f] disabled:cursor-not-allowed disabled:text-[#cbd5e1]"
                   >
@@ -1366,7 +1346,7 @@ function CoachPage() {
                 <CashFadeIn
                   as="div"
                   ref={cashVideoCarouselRef}
-                  className="flex gap-4 overflow-x-auto snap-x snap-mandatory scroll-smooth hide-scrollbar"
+                  className="flex gap-4 overflow-x-auto snap-x snap-mandatory scroll-smooth motion-reduce:scroll-auto hide-scrollbar"
                 >
                   {cashVideoSlides.map((video, index) => (
                     <CashFadeIn

@@ -22,6 +22,8 @@ for(const profile of legacy){
 const malformed=map({...row,profile:{sections:[null,{title:'合法標題',lines:'bad',media:[null]}],videos:[null,{src:123}],reviews:[null,{paragraphs:{},photos:'bad'}],heroBadges:{},abilityTags:{snowboard:{}}}})
 assert.equal(malformed.sections[0].lines.length,0);assert.equal(malformed.videos.length,0);assert.equal(malformed.reviews[0].photos.length,0)
 const page=fs.readFileSync(path.join(root,'src/pages/site/CoachPage.jsx'),'utf8')
+const siteImage=vm.createContext({exports:{},require:name=>{assert.equal(name,'react');return React}})
+vm.runInContext(compile(fs.readFileSync(path.join(root,'src/components/site/SiteImage.jsx'),'utf8')),siteImage)
 assert.ok(!page.includes("data/site/coaches"));assert.ok(!page.includes("data/site/cashReviews"))
 function render(coach,status,language='zh-Hant'){
   const states=[coach,status,0];let index=0
@@ -32,6 +34,7 @@ function render(coach,status,language='zh-Hant'){
     if(name.includes('contexts/SiteLocale')||name.includes('utils/siteLocale'))return require('./helpers/site-locale-harness.cjs')(React,language)
     if(name==='react-router-dom')return{useParams:()=>({slug:'qa-new'}),Link:noop}
     if(name==='../../api/websiteCoaches')return{fetchWebsiteCoaches(){},websiteCoachDetail:map}
+    if(name.endsWith('/SiteImage'))return siteImage.exports
     if(name.startsWith('../../components/'))return noop
     throw new Error(name)
   }})
@@ -42,6 +45,26 @@ assert.ok(render(null,'loading').includes('正在載入教練介紹'))
 assert.ok(render(null,'error').includes('重新載入'))
 assert.ok(render(null,'ready').includes('找不到教練頁面'))
 const fresh=render(map({...row,profile:{}}),'ready')
+const sections=[
+  {title:'個人經歷',lines:[]},
+  {title:'教學理念',lines:[' ', '\t']},
+  {title:'自我介紹',lines:['QA完整段落']},
+  {title:' ',lines:['QA無標題但有內文']},
+  {title:'QA空的其他段落',lines:[' ']},
+];
+const filled=render(map({...row,profile:{sections,videos:[]}}),'ready')
+assert.ok(filled.includes('QA完整段落') && filled.includes('QA無標題但有內文'))
+for(const heading of ['個人經歷','教學理念','QA空的其他段落']) assert.ok(!filled.includes(heading))
+assert.doesNotMatch(filled,/<h[23][^>]*>\s*<\/h[23]>/)
+const withoutPhoto=map({...row,profile:{sections:[{title:'自我介紹',lines:['QA完整段落'],media:[
+ {src:'',alt:'QA相簿圖說'},{alt:'QA未設定網址圖說'},{src:' '},{src:'//example.test/file.jpg',alt:'QA捨棄非允許來源'},
+]}],reviews:[{name:'QA',photos:[{src:'',alt:'QA不改評論照片'}]}]}});
+assert.deepEqual(Array.from(withoutPhoto.sections[0].media,photo=>photo.alt),['QA相簿圖說','QA未設定網址圖說']);
+assert.equal(withoutPhoto.reviews[0].photos.length,0);
+const withoutPhotoHtml=render(withoutPhoto,'ready');
+assert.ok(withoutPhotoHtml.includes('aria-label="QA相簿圖說"'));
+assert.ok(withoutPhotoHtml.includes('aria-label="QA未設定網址圖說"'));
+assert.ok(!withoutPhotoHtml.includes('src=""'));
 for(const language of ['en','ja']){
  const loaded=render(map({...row,profile:{sections:[{title:'教學理念',lines:['QA原始指導理念']},{title:'QA自訂段落',lines:['QA原始段落']}],videos:[],reviews:[]}}),'ready',language)
  assert.ok(loaded.includes(language==='en'?'Teaching philosophy':'指導方針'))

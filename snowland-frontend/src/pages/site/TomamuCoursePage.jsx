@@ -5,6 +5,7 @@ import { Link as RouterLink, useParams } from 'react-router-dom';
 import SiteLink from '../../components/site/SiteLink';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import { PublicCurrencyNotice, PublicCurrencySelect, usePublicPricePreview } from '../../components/site/PublicPricePreview';
 import HokkaidoMap from '../../components/site/HokkaidoMap';
 import tomamuSlopeMap from '../../assets/site/tomamu/course-map0102-cn.png';
 import { useSiteLink } from '../../hooks/useSiteBasePath';
@@ -22,13 +23,14 @@ function TomamuCoursePage() {
   const bookingUrl = useSiteLink('/booking');
   const { items: resortItems } = useSiteContent('course.resorts');
   const { pricing, isStale: pricingStale, isLoading: pricingLoading, error: pricingError } = useCoursePricing('tomamu');
-  const skiResorts = resortItems.map(siteContentToResort);
-  const resortNavigation = skiResorts;
+  const resortDetails = useSiteContent('course.resort-pages');
+  const skiResorts = resortItems.map(item => siteContentToResort(item, resortDetails));
+  const resortNavigation = skiResorts.filter(item => item.detailRoute);
   const resortCount = resortNavigation.length;
   const resortIndex = resortNavigation.findIndex((resort) => resort.slug === "tomamu");
   const activeResortIndex = resortIndex >= 0 ? resortIndex : 0;
-  const previousResort = resortCount ? resortNavigation[(activeResortIndex - 1 + resortCount) % resortCount] : null;
-  const nextResort = resortCount ? resortNavigation[(activeResortIndex + 1) % resortCount] : null;
+  const previousResort = resortCount > 1 ? resortNavigation[(activeResortIndex - 1 + resortCount) % resortCount] : null;
+  const nextResort = resortCount > 1 ? resortNavigation[(activeResortIndex + 1) % resortCount] : null;
   const tomamuResort = useMemo(
     () => skiResorts.find((resort) => resort.slug === "tomamu"),
     [skiResorts]
@@ -160,11 +162,8 @@ function TomamuCoursePage() {
   ];
   const pricePlan = pricing?.plans?.[priceTab] ?? null;
   const showHalfDay = pricing?.columns?.includes('half') ?? false;
-  const formatPrice = (value) => {
-    if (value === null || value === undefined || value === '') return '—';
-    if (typeof value === 'number') return `${pricing?.currency ?? 'NT$'}${value.toLocaleString('en-US')}`;
-    return String(value);
-  };
+  const pricePreview = usePublicPricePreview('tomamu', pricingLoading || pricingError ? null : pricing, priceTab);
+  const { formatPrice } = pricePreview;
   const priceTableRows = (pricePlan?.rows ?? []).map((row) => ({
     label: row.label,
     full: formatPrice(row.full),
@@ -394,7 +393,7 @@ function TomamuCoursePage() {
   const activeTransport = transportOptions.find((option) => option.id === activeDeparture);
   return (
     <div className="min-h-screen bg-[#0b1d2a] text-white flex flex-col">
-      <SiteHeader forceTransparent />
+      <SiteHeader forceTransparent priceCurrencyControl={<PublicCurrencySelect preview={pricePreview} />} />
       <main className="flex-1 w-full">
         <section ref={heroSectionRef} className="relative overflow-hidden bg-[#f3f0ea] text-[#1f2937]">
           <div className="absolute inset-0">
@@ -407,7 +406,7 @@ function TomamuCoursePage() {
           {previousResort && nextResort && (
             <>
               <SiteLink
-                to={previousResort.route}
+                to={previousResort.detailRoute}
                 className={`group absolute bottom-6 left-6 z-20 flex flex-col items-center gap-2 text-white/80 transition-all duration-300 ${
                   isHeroActive
                     ? "opacity-100 translate-x-0"
@@ -433,7 +432,7 @@ function TomamuCoursePage() {
                 </span>
               </SiteLink>
               <SiteLink
-                to={nextResort.route}
+                to={nextResort.detailRoute}
                 className={`group absolute bottom-6 right-6 z-20 flex flex-col items-center gap-2 text-white/80 transition-all duration-300 ${
                   isHeroActive
                     ? "opacity-100 translate-x-0"
@@ -697,6 +696,7 @@ function TomamuCoursePage() {
                       {pricePlan?.period || t('請至預約流程即時計價')}
                     </span>
                   </p>
+                  <PublicCurrencyNotice preview={pricePreview} />
                 </div>
 
                 <div
@@ -763,13 +763,13 @@ function TomamuCoursePage() {
                           {row.label}
                         </div>
                         <div
-                          className="px-4 py-3 text-center text-base"
+                          className="px-2 py-3 text-center text-base md:px-4"
                           style={{ color: priceTextColor }}
                         >
                           {row.full}
                         </div>
                         {showHalfDay && (
-                          <div className="px-4 py-3 text-center text-base" style={{ color: priceTextColor }}>
+                          <div className="px-2 py-3 text-center text-base md:px-4" style={{ color: priceTextColor }}>
                             {row.half}
                           </div>
                         )}

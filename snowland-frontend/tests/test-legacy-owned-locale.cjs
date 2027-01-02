@@ -13,7 +13,7 @@ function setup(language,flags={}){
   if(name==='framer-motion')return{motion:new Proxy({},{get:(_,tag)=>({initial,animate,variants,transition,whileInView,viewport,...props})=>React.createElement(tag,props)}),useReducedMotion:()=>true,useScroll:()=>({scrollY:0}),useTransform:()=>0};
   if(name.includes('useSiteContent'))return{useSiteContent:()=>({items:[],isLoading:!!flags.loading,error:flags.error?Error('QA'):null}),siteContentToPage:()=>null,siteContentToArticle:x=>x};
   if(name.endsWith('SiteLink'))return p=>React.createElement('a',{...p,href:'/snowland'+p.to},p.children);
-  if(/SiteHeader|SiteFooter/.test(name))return()=>null;
+  if(/SiteHeader|SiteFooter|SiteImage/.test(name))return()=>null;
   throw Error(name);
  }};
  const source=fs.readFileSync(path.join(root,'src/pages/site/LegacyContentPage.jsx'),'utf8');

@@ -6,6 +6,7 @@ import { schoolBookingApiPath } from '../../utils/tenant';
 import { motion, useReducedMotion, useScroll, useTransform } from 'framer-motion';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import SiteImage from '../../components/site/SiteImage';
 import { siteContentToArticle, siteContentToPage, useSiteContent } from '../../hooks/useSiteContent';
 
 const headingStyles = {
@@ -157,6 +158,23 @@ const getSectionParagraphs = (blocks = [], headingText) => {
 
 const stripLeadingBullet = (text = "") => text.replace(/^[–-]\s*/, "").trim();
 
+const JOIN_STEP_DEFAULTS = {
+  "join_001": "Step 1.",
+  "join_002": "填寫下方履歷表",
+  "join_003": "Step 2.",
+  "join_004": "送出應徵表單",
+  "join_005": "Step 3.",
+  "join_006": "加入SnowLand官方客服",
+  "join_007": "Step 4.",
+  "join_008": "通知SnowLand",
+  "join_009": "Step 5.",
+  "join_010": "等待SnowLand回覆",
+  "join_011": "Step 6.",
+  "join_012": "面談",
+  "join_013": "Step 7.",
+  "join_014": "錄取通知"
+};
+
 const CMS_LOCATION_BY_PAGE_KEY = {
   about: "about.snowland",
   "join-us": "about.join-us",
@@ -201,23 +219,6 @@ function LegacyContentPage({ pageKey, forceDarkHeader = false, forceLogoColor = 
   </div>;
   return <LegacyContentLayout key={pageKey} pageKey={pageKey} page={page} guidesArticles={articleItems.map(siteContentToArticle)} recruitmentEnabled={recruitmentEnabled} forceDarkHeader={forceDarkHeader} forceLogoColor={forceLogoColor} />;
 }
-
-const JOIN_STEP_DEFAULTS = {
-  "join_001": "Step 1.",
-  "join_002": "填寫下方履歷表",
-  "join_003": "Step 2.",
-  "join_004": "送出應徵表單",
-  "join_005": "Step 3.",
-  "join_006": "加入SnowLand官方客服",
-  "join_007": "Step 4.",
-  "join_008": "通知SnowLand",
-  "join_009": "Step 5.",
-  "join_010": "等待SnowLand回覆",
-  "join_011": "Step 6.",
-  "join_012": "面談",
-  "join_013": "Step 7.",
-  "join_014": "錄取通知"
-};
 
 const JOIN_STANDARD_LABELS = {
   join_020: "招募職位",
@@ -465,9 +466,10 @@ function LegacyContentLayout({ pageKey, page, guidesArticles, recruitmentEnabled
         <main className="flex-1 w-full">
           <section className="relative min-h-[56vh] overflow-hidden md:min-h-[76vh]">
             <div className="absolute inset-0">
-              <motion.img
+              <SiteImage as={motion.img}
                 src={j("join_050")}
                 alt={j("join_051")}
+                fallback={<div aria-hidden="true" className="h-full w-full bg-[#17384f]" />}
                 className="h-full w-full object-cover object-[center_25%] scale-[1.08] md:scale-[1.12] will-change-transform"
                 style={prefersReducedMotion ? undefined : { y: joinUsHeroY }}
               />
@@ -540,9 +542,10 @@ function LegacyContentLayout({ pageKey, page, guidesArticles, recruitmentEnabled
                   data-join-us-slide
                   className="relative min-w-[85%] md:min-w-[70%] snap-center overflow-hidden bg-[#f8fafc]"
                 >
-                  <img loading="lazy" decoding="async"
+                  <SiteImage loading="lazy" decoding="async"
                     src={j("join_063")}
                     alt={j("join_064")}
+                    fallbackLabel={t("照片準備中")}
                     className="h-[240px] sm:h-[280px] w-full object-cover"
                   />
                 </figure>
@@ -550,9 +553,10 @@ function LegacyContentLayout({ pageKey, page, guidesArticles, recruitmentEnabled
                   data-join-us-slide
                   className="relative min-w-[85%] md:min-w-[70%] snap-center overflow-hidden bg-[#f8fafc]"
                 >
-                  <img loading="lazy" decoding="async"
+                  <SiteImage loading="lazy" decoding="async"
                     src={j("join_065")}
                     alt={j("join_066")}
+                    fallbackLabel={t("照片準備中")}
                     className="h-[240px] sm:h-[280px] w-full object-cover"
                   />
                 </figure>
@@ -560,9 +564,10 @@ function LegacyContentLayout({ pageKey, page, guidesArticles, recruitmentEnabled
                   data-join-us-slide
                   className="relative min-w-[85%] md:min-w-[70%] snap-center overflow-hidden bg-[#f8fafc]"
                 >
-                  <img loading="lazy" decoding="async"
+                  <SiteImage loading="lazy" decoding="async"
                     src={j("join_067")}
                     alt={j("join_068")}
+                    fallbackLabel={t("照片準備中")}
                     className="h-[240px] sm:h-[280px] w-full object-cover"
                   />
                 </figure>
@@ -595,24 +600,27 @@ function LegacyContentLayout({ pageKey, page, guidesArticles, recruitmentEnabled
             <div className="grid gap-12 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] items-start">
               <div className="hidden lg:block space-y-4 lg:sticky lg:top-28">
                 <figure className="overflow-hidden rounded-sm border border-[#e2e8f0] bg-[#eef2f6] aspect-[4/5]">
-                  <img loading="lazy" decoding="async"
+                  <SiteImage loading="lazy" decoding="async"
                     src={j("join_063")}
                     alt={j("join_069")}
+                    fallbackLabel={t("照片準備中")}
                     className="h-full w-full object-cover object-center"
                   />
                 </figure>
                 <div className="grid gap-4 sm:grid-cols-2">
                   <figure className="overflow-hidden rounded-sm border border-[#e2e8f0] bg-[#f0f4f8] aspect-[4/3]">
-                    <img loading="lazy" decoding="async"
+                  <SiteImage loading="lazy" decoding="async"
                       src={j("join_065")}
                       alt={j("join_070")}
+                    fallbackLabel={t("照片準備中")}
                       className="h-full w-full object-cover object-center"
                     />
                   </figure>
                   <figure className="overflow-hidden rounded-sm border border-[#e2e8f0] bg-[#f0f4f8] aspect-[4/3]">
-                    <img loading="lazy" decoding="async"
+                  <SiteImage loading="lazy" decoding="async"
                       src={j("join_067")}
                       alt={j("join_071")}
+                    fallbackLabel={t("照片準備中")}
                       className="h-full w-full object-cover object-center"
                     />
                   </figure>
@@ -772,7 +780,7 @@ function LegacyContentLayout({ pageKey, page, guidesArticles, recruitmentEnabled
                 <div className="space-y-8 md:space-y-12">
                   {joinUsSteps.map((step, index) => (
                     <article
-                      key={step.title}
+                      key={index}
                       ref={(node) => {
                         joinUsStepRefs.current[index] = node;
                       }}
@@ -815,9 +823,10 @@ function LegacyContentLayout({ pageKey, page, guidesArticles, recruitmentEnabled
           <section className="max-w-6xl mx-auto px-6 md:px-10 py-14 md:py-20">
             <div className="relative max-w-3xl mx-auto overflow-hidden rounded-sm border border-[#e2e8f0] bg-[#f8fafc] px-6 py-10 md:px-10 md:py-12 text-center shadow-[0_18px_40px_rgba(15,23,42,0.12)]">
               <div className="absolute inset-0">
-                <img loading="lazy" decoding="async"
+                <SiteImage loading="lazy" decoding="async"
                   src={j("join_086")}
                   alt={j("join_087")}
+                  fallback={<div aria-hidden="true" className="h-full w-full bg-[#17384f]" />}
                   className="h-full w-full scale-[1.12] object-cover object-[100%_center]"
                 />
               </div>
