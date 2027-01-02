@@ -1,4 +1,5 @@
 from datetime import time, timedelta
+from unittest.mock import patch
 
 from django import forms
 from django.contrib.auth.models import User
@@ -11,6 +12,7 @@ from Client.models import Client
 from Coach.models import Coach, PayrollLine, PayrollStatement
 from Control.models import TenantStaffMembership
 from Resorts.models import Campus
+from booking.admin import lock_reservations
 from booking.models import Booking, CourseEvaluation, MemberDetail, Reservation, ReservationGroup
 
 
@@ -84,6 +86,8 @@ class AdminPayrollCompletionTests(TestCase):
                 PayrollLine.all_objects.filter(pk=self.line.pk).update(is_deleted=archived)
                 response = self.change(self.course_url, status='manually_assigned')
                 self.assert_reopen_blocked(response)
+                if archived:
+                    self.assertContains(response, '若薪資單已封存，請先還原。')
 
     def test_form_opened_before_publication_rechecks_payroll_at_save(self):
         PayrollStatement.objects.filter(pk=self.statement.pk).update(status='draft')
@@ -115,6 +119,20 @@ class AdminPayrollCompletionTests(TestCase):
         self.assert_reopen_blocked(self.change(self.lesson_url, reservation=self.other_course.pk))
         self.second_lesson.refresh_from_db()
         self.assertEqual(self.second_lesson.reservation_id, self.course.pk)
+
+    def test_completion_recorded_after_the_row_was_read_is_not_overwritten(self):
+        Reservation.objects.filter(pk=self.course.pk).update(status='manually_assigned')
+        original_people = self.course.number_of_people
+
+        def finish_then_lock(rows, extra_groups=()):
+            Reservation.objects.filter(pk=self.course.pk).update(status='completed')
+            return lock_reservations(rows, extra_groups)
+
+        with patch('booking.admin.lock_reservations', side_effect=finish_then_lock):
+            response = self.change(self.course_url, number_of_people=original_people + 1)
+
+        self.assert_reopen_blocked(response)
+        self.assertEqual(self.course.number_of_people, original_people)
 
     def test_lesson_without_a_payroll_line_can_use_the_existing_move_form(self):
         url = reverse('admin:booking_booking_change', args=[self.lesson.pk])
