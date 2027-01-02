@@ -453,6 +453,7 @@ class Booking(SoftDeleteModel):
     course_type = models.CharField(max_length=50, default='')
     course_name = models.CharField(max_length=50, default='')
     teaching_content = models.TextField(null=True, blank=True, editable=False)
+    undivided_group = models.JSONField(null=True, blank=True, editable=False)
     date = models.DateField()
     start_time = models.TimeField()
     end_time = models.TimeField()

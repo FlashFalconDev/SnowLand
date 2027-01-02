@@ -14,7 +14,7 @@ from rest_framework.response import Response
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework import serializers, status
 from rest_framework.exceptions import APIException, MethodNotAllowed, PermissionDenied, ValidationError, NotFound
-from rest_framework.fields import CharField, IntegerField
+from rest_framework.fields import CharField, IntegerField, ListField
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import User
@@ -41,6 +41,7 @@ import re
 
 from Client.models import Client, SiteContent
 from Client.tenant_settings import (
+    lesson_completion_first_lesson_date,
     booking_closures_enabled, order_import_enabled,
     coach_course_payroll_summary_enabled,
     evaluation_date_filter_defaults,
@@ -71,10 +72,13 @@ from booking.insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
     preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
+from booking.lesson_completion import (
+    completion_evidence_mode, is_sealed_assessment, lesson_completion_evidence, required_completion_evidence,
+)
+from booking.split_history import legacy_completion_slots
 from booking.lesson_member_origins import (
     current_origins, evidence_dates, evidence_members, live_origins, members_for_booking, prefetch_member_origins,
 )
-from booking.lesson_completion import is_sealed_assessment, lesson_completion_evidence
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment, SharedCourseClass,
     CancellationRequest, CourseEvaluation, NotificationTemplate, NotificationDelivery,
@@ -4190,18 +4194,30 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         else:
             reservation = booking.reservation
             group = reservation.group
-        reason = ('課程已確認完成，教學內容已封存' if reservation.status == 'completed' else
-                  evaluation_draft_block_reason(
-                      reservation, booking, group.payments.live().filter(status='paid').exists(),
-                      timezone.now(), course_timezone(reservation),
-                  ))
+        completed = reservation.status == 'completed'
+        cutoff = lesson_completion_first_lesson_date(tenant)
+        required = set()
+        if not completed:
+            legacy = legacy_completion_slots((group.pk,), cutoff).get(group.pk, ())
+            required = required_completion_evidence(list(reservation.bookings.live()), cutoff, legacy)
+        reason = '課程已確認完成，教學內容已封存'
+        if not completed:
+            reason = ('本堂沿用原完課方式' if booking.pk not in required else
+                      evaluation_draft_block_reason(reservation, booking, group.payments.live().filter(status='paid').exists(),
+                                                    timezone.now(), course_timezone(reservation)))
         can_edit = not reason and not self._is_readonly_assistant()
         if request.method == 'PATCH':
             if not can_edit:
                 return Response({'code': 400, 'msg': reason}, status=400)
             booking.teaching_content = text
             booking.save(update_fields=['teaching_content'])
-        return Response({'code': 200, 'data': {'teaching_content': booking.teaching_content or '', 'can_edit': can_edit}})
+        data = {
+            'teaching_content': booking.teaching_content or '', 'can_edit': can_edit,
+            'evidence_required': booking.pk in required,
+        }
+        if cutoff is not None:
+            data['completion_enabled'] = True
+        return Response({'code': 200, 'data': data})
 
     @action(detail=False, methods=['get', 'put'], url_path='rubric')
     @transaction.atomic
@@ -4497,14 +4513,20 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
 
         now = timezone.now()
         places = course_timezone_settings(request.tenant.pk)
+        cutoff = lesson_completion_first_lesson_date(request.tenant)
+        rows = list(reservations.order_by('-pk'))
+        legacy_slots = legacy_completion_slots({r.group_id for r in rows if r.status != 'completed'}, cutoff)
         courses = []
         targets = []
-        for reservation in reservations.order_by('-pk'):
+        for reservation in rows:
             bookings = list(reservation.bookings.all())
             completed = reservation.status == 'completed'
             course_zone = course_timezone(reservation, places)
             blocked_reason = '' if completed else course_completion_block_reason(
                 reservation, bookings, reservation.has_paid, now, course_zone,
+            )
+            required = set() if completed else required_completion_evidence(
+                bookings, cutoff, legacy_slots.get(reservation.group_id, ()),
             )
             sessions = []
             for booking in bookings:
@@ -4513,7 +4535,7 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
                     'id': booking.pk, 'date': booking.date, 'start_time': booking.start_time, 'end_time': booking.end_time,
                     'can_save_draft': not draft_blocked, 'draft_blocked_reason': draft_blocked,
                 }
-                if request.tenant.internal_code == 'snowland' and not completed and not draft_blocked:
+                if booking.pk in required and not draft_blocked:
                     session['teaching_content'] = booking.teaching_content or ''
                     if lesson_ends_at(booking, course_zone) <= now:
                         missing, evidence = lesson_completion_evidence(booking)
@@ -4529,6 +4551,8 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
                 'blocked_reason': blocked_reason,
                 'evaluations': [],
             }
+            if cutoff is not None:
+                course['completion_evidence_mode'] = None if completed else completion_evidence_mode(bookings, required)
             courses.append(course)
             if not completed:
                 targets.extend(
@@ -5573,7 +5597,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
     @action(detail=True, methods=['get', 'post'], url_path='course-supplements')
     def course_supplements(self, request, *args, **kwargs):
         from Coach.payroll_supplements import (
-            DuplicateCourseSupplement, available_supplement_bookings, verify_course_supplement,
+            DuplicateCourseSupplement, supplement_choices, supplement_records, verify_course_supplement,
         )
 
         if request.tenant.internal_code != 'snowland':
@@ -5582,14 +5606,9 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         if statement.campus.client_id != request.tenant.pk:
             raise NotFound()
         if request.method == 'GET':
-            data = {
-                'records': list(statement.course_supplements.order_by('pk').values(
-                    'id', 'booking_id', 'amount', 'note', 'verified_by_id', 'verified_at',
-                )),
-                'bookings': [{'id': row.pk, 'date': row.date, 'start_time': row.start_time, 'name': row.course_name}
-                             for row in available_supplement_bookings(statement)],
-            }
-            return Response({'code': 200, 'data': data})
+            return Response({'code': 200, 'data': {
+                'records': supplement_records(statement), 'bookings': supplement_choices(statement),
+            }})
         if not isinstance(request.data, dict) or not isinstance(request.data.get('note'), str):
             raise ValidationError({'note': '請輸入財務核對說明'})
         if request.data.get('verified') is not True:
@@ -5598,8 +5617,10 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         amount = IntegerField(min_value=1, max_value=10000000).run_validation(request.data.get('amount'))
         note = CharField(max_length=200).run_validation(request.data['note'])
         try:
+            award_keys = ListField(child=CharField(max_length=100)).run_validation(request.data.get('award_keys', []))
             item, created = verify_course_supplement(source_statement=statement, booking_id=booking_id,
-                amount=amount, note=note, actor=request.user)
+                amount=amount, note=note, actor=request.user, award_keys=award_keys,
+                fees_only=request.data.get('fees_only') is True)
         except DuplicateCourseSupplement as exc:
             return Response({'code': 409, 'msg': str(exc)}, status=409)
         except ValueError as exc:
@@ -7176,9 +7197,13 @@ def dashboard_stats(request, client_code):
 
     accessible_resorts = Resorts.objects.filter(client=tenant)
     if not request.can_view_all_campuses or request.selected_campus_id is not None:
-        history = exclude_test_orders(Reservation.objects.live(), 'group').filter(group__client=tenant, group__campus_id__in=campus_ids)
-        history = list(history.values_list('resort_id', flat=True)) + list(history.exclude(billing_resort=None).values_list('billing_resort_id', flat=True))
-        accessible_resorts = accessible_resorts.filter(Q(campuses__id__in=campus_ids) | Q(pk__in=history)).distinct()
+        history = exclude_test_orders(Reservation.objects.live(), 'group').filter(
+            group__client=tenant, group__campus_id__in=campus_ids,
+        )
+        billed = history.filter(billing_resort_fixed=True).values('billing_resort_id')
+        accessible_resorts = accessible_resorts.filter(
+            Q(campuses__id__in=campus_ids) | Q(pk__in=history.values('resort_id')) | Q(pk__in=billed),
+        ).distinct()
     resort_options = list(accessible_resorts.order_by('id').values('id', 'display_name'))
     resort_names = {item['id']: item['display_name'] for item in resort_options}
     resort_id = request.query_params.get('resort_id')
@@ -7191,9 +7216,12 @@ def dashboard_stats(request, client_code):
             return Response({'code': 400, 'msg': '請選擇有效雪場'}, status=400)
         if resort_id not in resort_names:
             return Response({'code': 403, 'msg': '無權查看此雪場的統計'}, status=403)
-        # Revenue follows the resort the order was billed under (corrected orders keep their original one).
-        groups = groups.filter(pk__in=Reservation.objects.live().annotate(billing_key=Case(When(billing_resort_fixed=True, then=F('billing_resort')), default=F('resort')))
-                               .filter(billing_key=resort_id).exclude(status__in=('cancelled', 'deleted')).values('group_id'))
+        billing_reservations = Reservation.objects.live().filter(
+            Q(billing_resort_fixed=True, billing_resort_id=resort_id)
+            | Q(billing_resort_fixed=False, resort_id=resort_id)
+        )
+        groups = groups.filter(pk__in=billing_reservations
+                               .exclude(status__in=('cancelled', 'deleted')).values('group_id'))
 
     from booking.operations import prefetch_order_activity
     groups = list(prefetch_order_activity(groups.select_related('campus', 'user')))
@@ -7760,7 +7788,7 @@ def _confirm_individual_course(request, coach, reservation_id, action):
         if r.status != 'pending_coach_confirmation':
             return Response({'code': 400, 'msg': '此課程目前狀態不可接受'}, status=400)
         r.status = 'manually_assigned'
-        r.save(update_fields=['status'])
+        r.save(update_fields=['status'], recalculate_fees=False)
         from booking.operations import sync_group_payment_window
         from .split_coach_substitution import release_accepted_substitution_notices
 
@@ -7781,7 +7809,7 @@ def _confirm_individual_course(request, coach, reservation_id, action):
         r.preferred_coach = None
         r.is_preferred_coach = False
         r.status = 'created'
-        r.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status'])
+        r.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status'], recalculate_fees=False)
         from booking.operations import sync_group_payment_window
         sync_group_payment_window(r.group)
         for b in r.bookings.live().all():

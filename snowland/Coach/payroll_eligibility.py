@@ -122,7 +122,9 @@ def settled_work(bookings, tenant_id, *, exclude_statement=None, by_hand=False):
     supplements = PayrollCourseSupplement.objects.filter(
         Q(booking_id__in=ids) | Q(work_key__in=class_work_keys),
         source_statement__coach__client_id=tenant_id,
-    ).values_list('booking_id', 'work_key', 'source_statement__coach_id', 'verified_at')
+    ).exclude(work_key__startswith='fees:').values_list(
+        'booking_id', 'work_key', 'source_statement__coach_id', 'verified_at',
+    )
     for booking_id, work_key, coach_id, verified_at in supplements:
         course_ids.add(booking_id)
         if work_key in class_work_keys:

@@ -9,8 +9,9 @@ from unittest.mock import patch
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import close_old_connections, connection
+from django.db import close_old_connections, connection, transaction
 from django.db.migrations.recorder import MigrationRecorder
+from django.forms import inlineformset_factory, modelform_factory
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 from PIL import Image
@@ -24,6 +25,7 @@ from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CourseTemplate, CourseType
 from Resorts.models import Campus, Resorts
 from booking.completion_test_fixtures import seed_completion_evidence
+from booking.course_timing import TOKYO
 from booking.models import (
     Booking, CourseAlbumAsset, CourseEvaluation, CourseMedia, MemberDetail, OrderRevision, Payment,
     Reservation, ReservationGroup, SharedCourseClass,
@@ -35,16 +37,32 @@ class CompletionMigrationTests(TestCase):
     @skipUnless(connection.vendor == 'mysql', 'requires the MySQL test runner to apply migrations')
     def test_mysql_applies_completion_and_supplement_migrations(self):
         applied = MigrationRecorder(connection).applied_migrations()
-        self.assertIn(('booking', '0068_booking_teaching_content'), applied)
-        self.assertIn(('Coach', '0030_payroll_course_supplement'), applied)
+        self.assertTrue({
+            ('booking', '0068_booking_teaching_content'), ('booking', '0072_booking_undivided_group'),
+            ('Coach', '0030_payroll_course_supplement'), ('Coach', '0032_payroll_supplement_awards'),
+        }.issubset(applied))
+        expected = {
+            (Booking._meta.db_table, 'teaching_content'): ('longtext', 'YES', None),
+            (Booking._meta.db_table, 'undivided_group'): ('json', 'YES', None),
+            (PayrollCourseSupplement._meta.db_table, 'source_order_id'): ('bigint unsigned', 'YES', None),
+            (PayrollCourseSupplement._meta.db_table, 'included_awards'): ('json', 'NO', None),
+        }
         with connection.cursor() as cursor:
-            booking_columns = connection.introspection.get_table_description(cursor, Booking._meta.db_table)
-            supplement_constraints = connection.introspection.get_constraints(cursor, PayrollCourseSupplement._meta.db_table)
-        self.assertIn('teaching_content', {column.name for column in booking_columns})
-        unique_source = supplement_constraints['uniq_payroll_supplement_work']
+            cursor.execute("""
+                SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
+                FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) IN (%s, %s)
+                    AND COLUMN_NAME IN ('teaching_content', 'undivided_group', 'source_order_id', 'included_awards')
+            """, [Booking._meta.db_table.lower(), PayrollCourseSupplement._meta.db_table.lower()])
+            actual = {(table.lower(), column): tuple(definition) for table, column, *definition in cursor.fetchall()}
+            constraints = connection.introspection.get_constraints(cursor, PayrollCourseSupplement._meta.db_table)
+        self.assertEqual(actual, {(table.lower(), col): value for (table, col), value in expected.items()})
+        self.assertEqual(PayrollCourseSupplement._meta.get_field('included_awards').get_default(), [])
+        self.assertTrue(any(item['index'] and item['columns'] == ['source_order_id'] for item in constraints.values()))
+        unique_source = constraints['uniq_payroll_supplement_work']
         self.assertTrue(unique_source['unique'])
         self.assertEqual(unique_source['columns'], ['source_statement_id', 'work_key'])
-        print(f'[221 MySQL] {self.id()} 0068_booking_teaching_content and 0030_payroll_course_supplement applied')
+        print(f'[221 MySQL] {self.id()} fresh bot schema and legacy uniqueness verified')
 
 
 class LessonWorkflowFixture:
@@ -74,6 +92,13 @@ class LessonWorkflowFixture:
         Payment.objects.create(reservation_group=self.group, user=self.learner, status='paid')
         self.complete_url = '/api/admin/snowland/coach/evaluations/course-completion/'
         self.admin_complete_url = f'/api/admin/snowland/orders/{self.group.pk}/complete-course/'
+        module = ModuleInfo.objects.create(module_sid='booking', module_name='QA Booking')
+        self.rollout = ModuleSetting.objects.create(client=self.tenant, module=module)
+        self.set_cutoff(self.first.date)
+
+    def set_cutoff(self, day):
+        self.rollout.settings = {'lesson_completion_first_lesson_date': day.isoformat()} if day else {}
+        self.rollout.save(update_fields=['settings'])
 
     def staff(self, username, role, permissions=None, *, campus=None, is_coach=False, tenant=None):
         user = User.objects.create_user(username)
@@ -155,10 +180,10 @@ class LessonCompletionEvidenceTests(LessonWorkflowFixture, TestCase):
                 self.assertEqual(self.finish().status_code, 400)
 
             with patch('django.utils.timezone.now', return_value=ends):
-                module, _ = ModuleInfo.objects.get_or_create(module_sid='booking', defaults={'module_name': 'QA 預約'})
-                ModuleSetting.objects.create(client=self.tenant, module=module, settings={
+                self.rollout.settings = {**self.rollout.settings,
                     'course_timezones': {'campuses': {str(self.campus.pk): 'Asia'}},
-                })
+                }
+                self.rollout.save(update_fields=['settings'])
                 response = upload(final_album)
                 self.assertEqual(response.status_code, 201, response.data)
                 self.assertTrue(final_lesson_available())
@@ -252,6 +277,114 @@ class LessonCompletionEvidenceTests(LessonWorkflowFixture, TestCase):
         self.assertEqual(self.finish().status_code, 400)
         Reservation.objects.filter(pk=self.reservation.pk).update(status='cancelled')
         self.assertEqual(self.coach_api.patch(self.content_url(self.second), payload, format='json').status_code, 400)
+
+
+class LessonCutoverTests(LessonWorkflowFixture, TestCase):
+    def setUp(self):
+        super().setUp()
+        CoachPayRule.objects.create(coach=self.coach, discipline='ski', hourly_rate=450)
+
+    def calculate(self):
+        return calculate_payroll_statement(coach=self.coach, campus=self.campus,
+            period_start=self.first.date, period_end=self.second.date)
+
+    def test_already_completed_legacy_courses_keep_payroll_with_or_without_photos(self):
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        self.assertFalse(OrderRevision.objects.filter(group=self.group, snapshot__has_key='completed_lessons').exists())
+        self.assertEqual(self.calculate().course_pay, 3600)
+
+        self.album_photo(self.first)
+        self.album_photo(self.second)
+        self.assertEqual(self.calculate().course_pay, 3600)
+
+    def assert_completion_mode(self, expected):
+        coach = self.coach_api.get(self.complete_url, {'booking': self.first.pk})
+        detail = self.admin.get(self.admin_complete_url.removesuffix('complete-course/'))
+        course, = coach.data['data']['list']
+        self.assertEqual(course['completion_evidence_mode'], expected)
+        self.assertEqual(detail.data['data']['reservations'][0]['completion_evidence_mode'], expected)
+        return course
+
+    def test_empty_cutoff_leaves_old_completion_and_payroll_available(self):
+        self.set_cutoff(None)
+        course, = self.coach_api.get(self.complete_url, {'booking': self.first.pk}).data['data']['list']
+        detail = self.admin.get(self.admin_complete_url.removesuffix('complete-course/')).data['data']
+        self.assertNotIn('completion_evidence_mode', course)
+        self.assertNotIn('completion_evidence_mode', detail['reservations'][0])
+        self.assertTrue(all('completion_missing' not in row and 'has_private_photo' not in row
+                            for row in course['sessions']))
+        response = self.admin.post(self.admin_complete_url, {'reservation_id': self.reservation.pk}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.calculate().course_pay, 3600)
+
+    def test_current_module_forms_reject_malformed_cutoff_dates(self):
+        form_class = modelform_factory(ModuleSetting, fields=('client', 'module', 'is_active', 'settings'))
+        cutoff = 'lesson_completion_first_lesson_date'
+        for value in ('2027/01/31', '20270131', '2027-02-29', ' 2027-01-31 ', 20270131, False, {}):
+            with self.subTest(value=value):
+                form = form_class(instance=self.rollout, data={
+                    'client': self.tenant.pk, 'module': self.rollout.module_id, 'is_active': True,
+                    'settings': {cutoff: value},
+                })
+                self.assertFalse(form.is_valid())
+                self.assertIn('YYYY-MM-DD', form.errors['settings'][0])
+        for settings in ({}, {cutoff: None}, {cutoff: ''}, {cutoff: '2028-02-29'}):
+            form = form_class(instance=self.rollout, data={
+                'client': self.tenant.pk, 'module': self.rollout.module_id, 'is_active': True, 'settings': settings,
+            })
+            self.assertTrue(form.is_valid(), form.errors)
+
+        formset_class = inlineformset_factory(
+            Client, ModuleSetting, fields=('module', 'is_active', 'settings'), extra=0,
+        )
+        formset = formset_class(instance=self.tenant, prefix='modules', data={
+            'modules-TOTAL_FORMS': 1, 'modules-INITIAL_FORMS': 1,
+            'modules-0-id': self.rollout.pk, 'modules-0-module': self.rollout.module_id,
+            'modules-0-is_active': True, 'modules-0-settings': {cutoff: '2027/01/31'},
+        })
+        self.assertFalse(formset.is_valid())
+        self.assertIn('YYYY-MM-DD', formset.errors[0]['settings'][0])
+
+    def test_admin_lesson_content_display_flag_is_omitted_when_cutoff_is_cleared(self):
+        url = self.content_url(self.first, coach=False)
+        self.assertEqual(self.admin.patch(url, {'teaching_content': 'QA classroom'}, format='json').status_code, 200)
+        self.assertIs(self.admin.get(url).data['data']['completion_enabled'], True)
+        self.set_cutoff(None)
+        saved = self.admin.get(url).data['data']
+        self.assertNotIn('completion_enabled', saved)
+        self.assertFalse(saved['can_edit'])
+        self.assertEqual(saved['teaching_content'], 'QA classroom')
+
+    def test_first_local_lesson_governs_the_whole_group_and_current_reschedule(self):
+        self.set_cutoff(self.second.date)
+        self.assert_completion_mode('legacy')
+
+        Booking.objects.filter(pk=self.first.pk).update(date=self.second.date, start_time=time(0), end_time=time(1))
+        course = self.assert_completion_mode('evidence')
+        self.assertTrue(all(row['completion_missing'] for row in course['sessions']))
+        self.assertEqual(self.finish().status_code, 400)
+
+        self.set_cutoff(self.second.date + timedelta(days=1))
+        self.assert_completion_mode('legacy')
+        response = self.finish()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.calculate().course_pay, 2250)
+
+    def test_strict_groups_do_not_pay_until_evidence_is_ready(self):
+        during_lesson = datetime.combine(self.second.date, time(11), tzinfo=TOKYO)
+        after_lesson = datetime.combine(self.second.date, time(13, 1), tzinfo=TOKYO)
+        with patch('django.utils.timezone.now', return_value=during_lesson):
+            self.assertEqual(self.finish().status_code, 400)
+            self.assertEqual(self.calculate().course_pay, 0)
+
+        with patch('django.utils.timezone.now', return_value=after_lesson):
+            response = self.admin.post(self.admin_complete_url, {'reservation_id': self.reservation.pk}, format='json')
+            self.assertEqual(response.status_code, 400)
+            self.assertIn('當次教學內容、學員評量、本堂私有照片', response.data['msg'])
+            self.assertEqual(self.calculate().course_pay, 0)
+
+        self.seal_ready_course()
+        self.assertEqual(self.calculate().course_pay, 3600)
 
 
 class CourseSupplementTests(LessonWorkflowFixture, TestCase):
@@ -355,15 +488,18 @@ class CourseSupplementTests(LessonWorkflowFixture, TestCase):
         self.assertEqual(self.finance.post(self.supplement_url(locked), self.supplement(locked), format='json').status_code, 201)
         self.assertEqual(PayrollCourseSupplement.objects.count(), 1)
 
-    def test_open_period_and_unsealed_lesson_are_not_supplements(self):
+    def test_only_completed_work_in_a_settled_period_can_be_supplemented_even_without_a_seal(self):
+        self.set_cutoff(None)
         statement = self.statement('draft')
         self.assertEqual(self.finance.post(self.supplement_url(statement), self.supplement(statement), format='json').status_code, 400)
         PayrollStatement.objects.filter(pk=statement.pk).update(status='confirmed')
-        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
         self.assertEqual(self.finance.post(self.supplement_url(statement), self.supplement(statement), format='json').status_code, 400)
+        response = self.admin.post(self.admin_complete_url, {'reservation_id': self.reservation.pk}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(OrderRevision.objects.filter(group=self.group, snapshot__has_key='completed_lessons').exists())
+        self.assertEqual(self.finance.post(self.supplement_url(statement), self.supplement(statement), format='json').status_code, 201)
 
-    def test_shared_class_bookings_have_one_payroll_identity(self):
-        locked = self.statement('paid')
+    def shared_class(self):
         category = CourseCategory.objects.create(client=self.tenant, name='QA 類別')
         course_type = CourseType.objects.create(category=category, name='QA 共班')
         template = CourseTemplate.objects.create(course_type=course_type, name='QA 共班範本', duration_hours=2)
@@ -379,8 +515,63 @@ class CourseSupplementTests(LessonWorkflowFixture, TestCase):
                 start_time=shared.start_time, end_time=shared.end_time, is_scheduled=True))
             Payment.objects.create(reservation_group=group, status='paid')
             seed_completion_evidence(reservation)
-            response = self.coach_api.patch(self.complete_url, {'reservation_id': reservation.pk}, format='json')
+        return shared, bookings
+
+    def finish_class(self, *bookings):
+        for booking in bookings:
+            response = self.coach_api.patch(self.complete_url, {'reservation_id': booking.reservation_id}, format='json')
             self.assertEqual(response.status_code, 200, response.data)
+
+    def test_second_order_of_a_settled_class_can_still_settle_its_own_designation_fee(self):
+        CoachPayRule.objects.create(coach=self.coach, discipline='ski', hourly_rate=450, specified_fee=300)
+        period = {'coach': self.coach, 'campus': self.campus, 'period_start': self.first.date, 'period_end': self.second.date}
+        for finished_before in (0, 1):
+            with self.subTest(finished_before=finished_before), transaction.atomic():
+                _, bookings = self.shared_class()
+                Reservation.objects.filter(pk__in=[row.reservation_id for row in bookings]).update(
+                    is_preferred_coach=True, coach_fee=1000)
+                self.finish_class(*bookings[:finished_before])
+                locked = calculate_payroll_statement(**period) if finished_before else self.statement('confirmed')
+                PayrollStatement.objects.filter(pk=locked.pk).update(status='confirmed')
+                self.finish_class(*bookings[finished_before:])
+                url = self.supplement_url(locked)
+                if not finished_before:
+                    lesson, = self.finance.get(url).data['data']['bookings']
+                    saved = self.finance.post(url, self.supplement(locked, booking_id=lesson['id'], amount=1200,
+                        award_keys=[row['key'] for row in lesson['award_options']]), format='json')
+                    self.assertEqual(saved.status_code, 201, saved.data)
+                left, = self.finance.get(url).data['data']['bookings']
+                self.assertEqual((left['id'], left['fees_only'], left['hourly_amount']), (bookings[1].pk, True, None))
+                payload = self.supplement(locked, booking_id=left['id'], amount=300, fees_only=True,
+                    award_keys=[row['key'] for row in left['award_options']])
+                self.assertEqual([self.finance.post(url, payload, format='json').status_code for _ in range(2)], [201, 200])
+                self.assertEqual(self.finance.get(url).data['data']['bookings'], [])
+                transaction.set_rollback(True)
+
+    def test_a_fee_only_record_does_not_settle_a_lesson_hour(self):
+        from Coach.payroll_eligibility import settled_work
+
+        statement = self.statement('paid')
+        PayrollCourseSupplement.objects.create(
+            source_statement=statement, source_order_id=self.group.pk, booking_id=self.first.pk,
+            work_key=f'fees:{self.first.pk}:1', amount=300, note='QA fee audit', verified_by_id=self.finance_user.pk,
+            included_awards=[{'key': 'QA-fee', 'kind': 'specified', 'reservation_id': self.reservation.pk, 'amount': 300}],
+        )
+        self.assertNotIn(self.first.pk, settled_work([self.first], self.tenant.pk)[0])
+
+    def test_records_name_the_lesson_the_order_and_the_verifier(self):
+        locked = self.statement('paid')
+        self.seal_ready_course()
+        self.finance.post(self.supplement_url(locked), self.supplement(locked), format='json')
+        record, = self.finance.get(self.supplement_url(locked)).data['data']['records']
+        self.assertEqual(record['verified_by'], 'qa-finance')
+        self.assertEqual(record['lesson'], {'date': self.first.date, 'start_time': self.first.start_time,
+            'name': 'QA 雙板', 'order_number': self.group.order_number or f'訂單 #{self.group.pk}'})
+
+    def test_shared_class_bookings_have_one_payroll_identity(self):
+        locked = self.statement('paid')
+        shared, bookings = self.shared_class()
+        self.finish_class(*bookings)
         replies = [self.finance.post(self.supplement_url(locked), self.supplement(locked, booking_id=booking.pk), format='json')
                    for booking in bookings]
         self.assertEqual([reply.status_code for reply in replies], [201, 200])

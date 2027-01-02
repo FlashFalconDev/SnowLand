@@ -833,7 +833,7 @@ def all_course_permission(request, Client_Info=None):
                         if reservation.status in ['auto_assigned', 'manually_assigned']:
                             reservation.status = 'created'  # 待排課
                     
-                    reservation.save(update_fields=['preferred_coach', 'status'])
+                    reservation.save(update_fields=['preferred_coach', 'status'], recalculate_fees=False)
                 
                 return JsonResponse({'code': 100, 'msg': '保存成功'})
                 
@@ -869,7 +869,7 @@ def all_course_permission(request, Client_Info=None):
                             # 設為待排課狀態
                             reservation.status = 'created'  # 待排課
                         
-                        reservation.save(update_fields=['preferred_coach', 'status'])
+                        reservation.save(update_fields=['preferred_coach', 'status'], recalculate_fees=False)
                     
                     # 導入排課模組並執行排課
                     try:
@@ -912,7 +912,7 @@ def all_course_permission(request, Client_Info=None):
                                 
                                 # 恢復其他狀態
                                 reservation.status = backup['old_status']
-                                reservation.save(update_fields=['preferred_coach', 'status'])
+                                reservation.save(update_fields=['preferred_coach', 'status'], recalculate_fees=False)
                                 
                                 # 恢復booking的排課狀態
                                 for booking_id, old_scheduled in backup['old_bookings_scheduled']:
@@ -936,7 +936,7 @@ def all_course_permission(request, Client_Info=None):
                             else:
                                 reservation.preferred_coach = None
                             reservation.status = backup['old_status']
-                            reservation.save(update_fields=['preferred_coach', 'status'])
+                            reservation.save(update_fields=['preferred_coach', 'status'], recalculate_fees=False)
                         
                         return JsonResponse({'code': 500, 'msg': '排課模組無法載入，請聯繫技術人員'})
                     
@@ -953,7 +953,7 @@ def all_course_permission(request, Client_Info=None):
                             else:
                                 reservation.preferred_coach = None
                             reservation.status = backup['old_status']
-                            reservation.save(update_fields=['preferred_coach', 'status'])
+                            reservation.save(update_fields=['preferred_coach', 'status'], recalculate_fees=False)
                     except Exception as restore_error:
                         print(f'恢復狀態時發生錯誤: {restore_error}')
                     
@@ -2593,9 +2593,8 @@ def coach_confirm_course(request, Client_Info=None):
             # 2. 重置為待排課狀態
             reservation.status = 'created'  # 創建預約（待排課）
             reservation.preferred_coach = None  # 清除教練指派
-            # 與新版拒接一致：指定教練拒接後不再鎖定該教練，後台才能改派
             reservation.is_preferred_coach = False
-            reservation.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status'])
+            reservation.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status'], recalculate_fees=False)
 
             # 3. 清除相關 booking 的排程狀態
             for booking in reservation.bookings.live().all():
@@ -2659,7 +2658,7 @@ def coach_confirm_course(request, Client_Info=None):
                 print('無法導入排課模組')
                 # 如果無法執行排課，設為需要人工處理
                 reservation.status = 'manual_assignment_needed'  # 需人工排定教練
-                reservation.save(update_fields=['status'])
+                reservation.save(update_fields=['status'], recalculate_fees=False)
                 
                 return JsonResponse({
                     'success': True, 
@@ -2670,7 +2669,7 @@ def coach_confirm_course(request, Client_Info=None):
                 print(f'重新排課過程發生錯誤: {e}')
                 # 如果排課過程出錯，設為需要人工處理
                 reservation.status = 'manual_assignment_needed'  # 需人工排定教練
-                reservation.save(update_fields=['status'])
+                reservation.save(update_fields=['status'], recalculate_fees=False)
                 
                 return JsonResponse({
                     'success': True, 

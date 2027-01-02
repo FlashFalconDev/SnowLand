@@ -149,7 +149,7 @@ def workload_resorts(tenant, campus_ids):
     if campus_ids is not None:
         # A completed lesson corrected to another campus's resort stays reportable by its own campus.
         corrected = Reservation.objects.live().filter(
-            group__client=tenant, group__campus_id__in=campus_ids,
+            group__client=tenant, group__campus_id__in=campus_ids, billing_resort_fixed=True,
         ).exclude(resort_id=None).values('resort_id')
         resorts = resorts.filter(Q(campuses__id__in=campus_ids) | Q(pk__in=corrected))
     return resorts.order_by('display_order', 'id').distinct()

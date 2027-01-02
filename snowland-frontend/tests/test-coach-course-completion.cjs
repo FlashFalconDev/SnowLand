@@ -13,12 +13,13 @@ const compile = (code, fileName) => ts.transpileModule(code, { fileName, compile
   jsx: ts.JsxEmit.React, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020,
 } }).outputText
 
-const session = { id: 7, date: '2026-12-01', start_time: '09:00:00', end_time: '11:00:00', can_save_draft: true, has_private_photo: false }
+const session = { id: 7, date: '2026-12-01', start_time: '09:00:00', end_time: '11:00:00', can_save_draft: true, teaching_content: '', has_private_photo: false }
 const member = {
   id: null, booking: session.id, member: 19, course_date: session.date, can_edit_assessment: true,
   member_name: 'QA 學員', coach_notes: '已練習煞車', self_assessment: {},
 }
-const ready = { reservation_id: 1, order_number: 'QA-ready', sessions: [session], evaluations: [member], completed: false, blocked_reason: '' }
+const ready = { reservation_id: 1, order_number: 'QA-ready', sessions: [session], evaluations: [member], completed: false, blocked_reason: '',
+  completion_evidence_mode: 'evidence' }
 const waitingForEnd = '還有課程尚未結束，不能標記完課'
 const future = { ...ready, reservation_id: 2, order_number: 'QA-future', sessions: [{
   ...session, date: '2026-12-04', can_save_draft: false, draft_blocked_reason: '課程尚未開始，還不能填寫評量',
@@ -26,7 +27,7 @@ const future = { ...ready, reservation_id: 2, order_number: 'QA-future', session
 const cancelled = { ...ready, reservation_id: 3, order_number: 'QA-cancelled', sessions: [{
   ...session, can_save_draft: false, draft_blocked_reason: '此課程已取消，無法填寫評量',
 }], evaluations: [], blocked_reason: '此課程已取消，無法確認完課' }
-const completed = { ...ready, reservation_id: 4, order_number: 'QA-completed', evaluations: [], completed: true }
+const completed = { ...ready, reservation_id: 4, order_number: 'QA-completed', evaluations: [], completed: true, completion_evidence_mode: null }
 const started = { ...ready, reservation_id: 5, order_number: 'QA-started', blocked_reason: waitingForEnd }
 const incomplete = { ...ready, reservation_id: 6, order_number: 'QA-incomplete', sessions: [{
   ...session, completion_missing: ['當次教學內容', '本堂私有照片'],
@@ -87,6 +88,9 @@ function harness(rows, pending = false, patchError) {
     learningProgressFromText: content => content ? { 練習: content } : {},
     learningProgressToText: progress => progress.練習 || '',
     Field: ({ children }) => children, Save: () => null, Loader2: () => null,
+    completionEvidenceLabels: { legacy: '沿用原完課方式', evidence: '完課需各堂教學內容、至少一張照片及適用評量' },
+    LessonTeachingContent: () => React.createElement('div', { 'aria-label': '本堂教學內容' }),
+    ScopedLessonTeachingContent: () => null,
     Link: ({ children, to }) => React.createElement('a', { href: to }, children),
   })
   vm.runInContext(compile(src('api/operations.ts'), 'operations.ts'), context)
@@ -99,6 +103,21 @@ function harness(rows, pending = false, patchError) {
     renderCard: props => { hook = 0; return context.EvaluationCard(props) },
   }
 }
+
+function renderScopedTeachingContent(query) {
+  const context = {
+    exports: {}, React, require: key => key === '@tanstack/react-query' ? { useQuery: () => query } : {},
+  }
+  vm.runInNewContext(compile(src('components/LessonTeachingContent.tsx'), 'lesson-content.tsx'), context)
+  return context.exports.ScopedLessonTeachingContent({ client: 'snowland', booking: session.id, coachView: false })
+}
+
+assert.equal(renderScopedTeachingContent({ isPending: true }), null)
+assert.equal(renderScopedTeachingContent({ isError: true }), null)
+const archivedContent = { teaching_content: 'QA 尚未啟用', can_edit: false, evidence_required: false }
+assert.equal(renderScopedTeachingContent({ data: archivedContent }), null)
+assert.equal(renderScopedTeachingContent({ data: { ...archivedContent, completion_enabled: true } }).props.initial,
+  archivedContent.teaching_content)
 
 function find(node, predicate) {
   if (!React.isValidElement(node)) return
@@ -207,6 +226,16 @@ async function main() {
   assert.match(multiHtml, /本堂已有私有照片/)
   assert.doesNotMatch(multiHtml, /本堂尚缺至少一張私有照片/)
   assert.doesNotMatch(multiHtml, /09:00–11:00/)
+  const { teaching_content: _content, has_private_photo: _photo, ...legacySession } = session
+  const legacy = harness([{ ...ready, completion_evidence_mode: 'legacy', sessions: [legacySession] }])
+  const legacyHtml = renderToStaticMarkup(legacy.context.CoachCourseCompletionPanel({ client: 'snowland', booking: '7', date: '' }))
+  assert.match(legacyHtml, /沿用原完課方式/)
+  assert.doesNotMatch(legacyHtml, /本堂教學內容|尚缺至少一張私有照片/)
+  const { completion_evidence_mode: _mode, ...original } = { ...ready, sessions: [legacySession] }
+  const originalHtml = renderToStaticMarkup(harness([original]).context
+    .CoachCourseCompletionPanel({ client: 'snowland', booking: null, date: '' }))
+  assert.match(originalHtml, /2026-12-01 09:00–11:00/)
+  assert.doesNotMatch(originalHtml, /<details|開始課程|沿用原完課方式/)
   const optionalComment = harness([ready])
   const optionalCard = optionalComment.renderCard({ row: secondDraft, coachView: true,
     pendingCourseCanSubmit: true, initiallyEditing: true })
