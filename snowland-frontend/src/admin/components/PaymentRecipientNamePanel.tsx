@@ -70,7 +70,7 @@ export function PaymentRecipientNamePanel({ orderId }: { orderId: number }) {
     {awaitingSelection ? (
       <details>
         <summary className="min-h-11 cursor-pointer rounded-sm py-3 font-medium text-gray-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-600 dark:text-white">
-          付款完成信收件姓名 · 1 封待選，不選照寄
+          付款完成信要寫收件人姓名嗎？不選也會寄
         </summary>
         <div className="mt-2 space-y-2">{content}</div>
       </details>
