@@ -13,8 +13,9 @@ export default function CourseAreaPage() {
   const { resort: slug } = useParams();
   const areas = useSiteContent('course.areas', {contentType:'page'});
   const resorts = useSiteContent('course.resorts', {contentType:'page'});
+  const resortDetails = useSiteContent('course.resort-pages');
   const area = areas.items.find(item => item.external_id === slug);
-  const bySlug = new Map(resorts.items.map(item => { const resort = siteContentToResort(item); return [resort.slug,resort]; }));
+  const bySlug = new Map(resorts.items.map(item => { const resort = siteContentToResort(item, resortDetails); return [resort.slug,resort]; }));
   const selected = (Array.isArray(area?.metadata?.resort_slugs) ? area.metadata.resort_slugs : []).map(key => bySlug.get(key)).filter(Boolean);
   const loading = areas.isLoading || resorts.isLoading;
   const failed = areas.error || resorts.error;

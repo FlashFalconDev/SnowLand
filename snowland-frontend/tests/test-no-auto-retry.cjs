@@ -79,8 +79,8 @@ const allowedNavigations = {
 // 追蹤程式的例外不只看總數：整頁導向與唯一的 pageshow 處理都要逐字符合（忽略縮排與註解）。
 const squash = text => text.replace(/\/\/.*$/gm, '').replace(/\s+/g, ' ').trim()
 const trackingNavigations = [
-  // GTM 容器：只在離開首頁時前往使用者點的網址。
-  "if (!gtmPreviewPage(target, base)) { win.location[method === 'replaceState' ? 'replace' : 'assign'](target.href); return; }",
+  // GTM 容器：換到不同網址時用新文件重新判定，避免原容器看到新網址。
+  "if (!gtmLivePage(target, base) || target.href !== win.location.href) { win.location[method === 'replaceState' ? 'replace' : 'assign'](target.href); return; }",
   // 直接 SDK：只在前往非公開頁時先停止追蹤再前往。
   "if (url != null && !publicTrackingPage(url, basePath, win.location.origin)) { stop(); cleanup(); win.location[method === 'replaceState' ? 'replace' : 'assign'](new URL(url, win.location.href).href); return; }",
 ]

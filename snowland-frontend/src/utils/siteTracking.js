@@ -5,6 +5,13 @@ const PUBLIC_SECTIONS = new Set(['course', 'coach', 'about', 'faq', 'news', 'gui
 const BUTTONS = new Set(['booking_start', 'view_courses', 'contact_open', 'membership_open']);
 const GTM_ID = 'GTM-53Z559DD';
 const GTM_LANDING = 'https://snowland.tw/snowland/';
+const GTM_ROOT = 'https://snowland.tw/';
+const CLICK_IDS = new Set(['gclid', 'fbclid', 'gbraid', 'wbraid']);
+const GOOGLE_AD_FIELDS = new Set(['gad_source', 'gad_campaignid']);
+const CAMPAIGN_LABELS = new Set([
+  'utm_id', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
+  'utm_source_platform', 'utm_creative_format', 'utm_marketing_tactic',
+]);
 const LIVE_KEY = 'snowland:tracking-gtm:/snowland';
 const WITHDRAWAL_KEY = `${LIVE_KEY}:withdrawal`;
 const MAX_TIMEOUT = 2147483647;
@@ -59,10 +66,38 @@ export function trackingConfig(item, preview = false) {
   return ga4 || meta ? {ga4, meta, fingerprint: `${VERSION}:${ga4}:${meta}`} : null;
 }
 
-// The root entry redirects to this exact landing page. No second load at /,
-// no wildcard paths, aliases, query strings, fragments, or other hostnames.
+// The networkless preview keeps its exact landing URL.
 export function gtmPreviewPage(location, basePath) {
   return basePath === '/snowland' && location.href === GTM_LANDING;
+}
+
+function validLandingUrl(href, landing) {
+  if (href === landing) return true;
+  if (typeof href !== 'string' || !href.startsWith(landing + '?')) return false;
+  const query = href.slice(landing.length + 1);
+  if (!query || query.length > 2048) return false;
+  const seen = new Set();
+  for (const part of query.split('&')) {
+    // Validate each raw pair rather than normalizing unknown keys or values.
+    const match = /^([a-z_]+)=([A-Za-z0-9._~-]+)$/.exec(part);
+    if (!match || match[0] !== part) return false;
+    const [, key, value] = match;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    if (key === '_dbg' && value === '1') continue;
+    if (GOOGLE_AD_FIELDS.has(key) && /^[0-9]{1,20}$/.test(value)) continue;
+    if (key === 'gtm_debug' && /^[0-9]{10,16}$/.test(value)) continue;
+    const compact = value.replace(/[-._~]/g, '');
+    if (/^(?:0|(?:00)?8860?)9[0-9]{8}$/.test(compact) || /^[A-Za-z][0-9]{9}$/.test(compact)) return false;
+    if (CLICK_IDS.has(key) && /^[A-Za-z0-9_-]{1,512}$/.test(value)) continue;
+    if (CAMPAIGN_LABELS.has(key) && value.length <= 160) continue;
+    return false;
+  }
+  return true;
+}
+
+export function gtmLivePage(location, basePath) {
+  return basePath === '/snowland' && validLandingUrl(location.href, GTM_LANDING);
 }
 
 // An opaque, fixed data document: no inherited URL/base, credentials, parent
@@ -116,10 +151,13 @@ export function createTrackingRuntime(win, liveBuild = false) {
   const key = () => `snowland:tracking${config?.gtmPreview ? '-preview' : ''}:${basePath}`;
   // Back/forward inside one document cannot be intercepted, so the container may
   // only enter a document that has never shown any page but the landing page.
-  const entry = win.performance?.getEntriesByType?.('navigation')?.[0]?.name;
-  const landingEntry = href => href === 'https://snowland.tw/' || gtmPreviewPage({href}, '/snowland');
+  const navigation = win.performance?.getEntriesByType?.('navigation')?.[0];
+  const entry = navigation?.name;
+  const landingPage = liveBuild ? gtmLivePage : gtmPreviewPage;
+  const landingEntry = href => (liveBuild ? validLandingUrl(href, GTM_ROOT) : href === GTM_ROOT) ||
+    landingPage({href}, '/snowland');
   let leftLanding = !landingEntry(win.location.href) || Boolean(entry && !landingEntry(entry));
-  const noteRoute = () => { if (!gtmPreviewPage(win.location, '/snowland')) leftLanding = true; };
+  const noteRoute = () => { if (!landingPage(win.location, '/snowland')) leftLanding = true; };
   // The preview needs Google consent; the live container needs Google AND Meta.
   const granted = value => value?.analytics === true && (!config?.live || value.marketing === true);
   const privacySignal = () => win.navigator.globalPrivacyControl === true || win.navigator.doNotTrack === '1';
@@ -191,7 +229,7 @@ export function createTrackingRuntime(win, liveBuild = false) {
     const next = privacySignal() ? {analytics: false, marketing: false}
       : (consentElapsed ? null : validChoice(snapshot?.value));
     if (containerLayer && (!matchesInitial(snapshot) || !granted(next) || remaining() <= 0 ||
-      !gtmPreviewPage(win.location, basePath))) haltContainer();
+      !gtmLivePage(win.location, basePath))) haltContainer();
     const changed = liveWithdrawal !== snapshot?.withdrawal;
     liveWithdrawal = snapshot?.withdrawal;
     updatePreviewChoice(next, force || changed);
@@ -244,7 +282,7 @@ export function createTrackingRuntime(win, liveBuild = false) {
           if (url != null) {
             const target = new URL(url, win.location.href);
             if (sameDocumentAnchor(target)) { reveal(target); return; }
-            if (!gtmPreviewPage(target, base)) {
+            if (!gtmLivePage(target, base) || target.href !== win.location.href) {
               win.location[method === 'replaceState' ? 'replace' : 'assign'](target.href);
               return;
             }
@@ -304,7 +342,7 @@ export function createTrackingRuntime(win, liveBuild = false) {
     const originalPush = win.history.pushState, originalReplace = win.history.replaceState;
     function guard(original) {
       return function(state, unused, url) {
-        if (active && url != null && !gtmPreviewPage(new URL(url, win.location.href), basePath)) {
+        if (active && url != null && !landingPage(new URL(url, win.location.href), basePath)) {
           leftLanding = true; previewAttempted = true; removePreviewFrame();
         }
         return original.call(win.history, state, unused, url);
@@ -312,7 +350,7 @@ export function createTrackingRuntime(win, liveBuild = false) {
     }
     const push = guard(originalPush), replace = guard(originalReplace);
     const onNavigation = () => {
-      if (active && !gtmPreviewPage(win.location, basePath)) { leftLanding = true; previewAttempted = true; stopPreview(); }
+      if (active && !landingPage(win.location, basePath)) { leftLanding = true; previewAttempted = true; stopPreview(); }
     };
     const onPageHide = event => {
       if (!active) return;
@@ -406,10 +444,14 @@ export function createTrackingRuntime(win, liveBuild = false) {
       notice('追蹤服務無法載入，已停止追蹤；不影響網站使用。');
     }
   }
-  const referrerSafe = () => {
+  const referrerSafe = (live = false) => {
     if (!win.document.referrer) return true;
     try {
       const ref = new URL(win.document.referrer);
+      // Saving consent reloads the same approved landing URL. Do not extend
+      // this exception to other referrals, query changes, or other routes.
+      if (live && navigation?.type === 'reload' && ref.href === win.location.href &&
+        gtmLivePage(win.location, basePath)) return true;
       return !ref.search && !ref.hash && (ref.origin !== win.location.origin || Boolean(publicTrackingPage(ref.href, basePath, win.location.origin)));
     } catch { return false; }
   };
@@ -501,7 +543,7 @@ export function createTrackingRuntime(win, liveBuild = false) {
     catch { stop(); notice('追蹤服務無法執行，已停止追蹤；不影響網站使用。'); }
   }
   function saveLive(selected, expected) {
-    if (consentNavigation || !gtmPreviewPage(win.location, basePath)) return false;
+    if (consentNavigation || !gtmLivePage(win.location, basePath)) return false;
     const snapshot = reconcileLive();
     if (!snapshot) return false;
     const allow = granted(selected);
@@ -579,8 +621,8 @@ export function createTrackingRuntime(win, liveBuild = false) {
             deadlineMono = Math.min(deadlineMono, mono);
           }
           const snapshot = reconcileLive();
-          if (firstLiveCheck && !leftLanding && !previewPageHidden && referrerSafe() && !competingTracking() &&
-            gtmPreviewPage(win.location, basePath) && granted(choice) && matchesInitial(snapshot)) {
+          if (firstLiveCheck && !leftLanding && !previewPageHidden && referrerSafe(true) && !competingTracking() &&
+            gtmLivePage(win.location, basePath) && granted(choice) && matchesInitial(snapshot)) {
             deadlineWall = Math.min(choice.expires, wall);
             deadlineMono = Math.min(consentDeadlineMono, mono);
             if (remaining() > 0) { loadContainer(); armDeadline(); }
