@@ -43,8 +43,9 @@ export function PaymentRecipientNamePanel({ orderId }: { orderId: number }) {
   // The box belongs to exactly the name, address and recipient version on screen; any change on reload clears it.
   const token = data ? `${data.name}|${data.address}|${data.version}` : ''
   const ticked = !!data && checked === token
-  return <div className="space-y-2 border-t border-gray-200 pt-3 text-sm dark:border-gray-600" data-testid="payment-recipient-name">
-    <p className="font-medium text-gray-900 dark:text-white">付款完成 Email 的收件人姓名</p>
+  // The API exposes one optional recipient-name confirmation per order.
+  const awaitingSelection = !query.isLoading && !query.isError && data?.can_confirm && !data.confirmed
+  const content = <>
     {query.isLoading ? <p role="status">讀取中…</p> : query.isError ? <p role="alert">無法讀取本單的收件人資料。</p> : data && <>
       <p>要確認的姓名：<strong>{data.name || '（此訂單帳號沒有姓名）'}</strong></p>
       <p>實際收件地址：<strong>{data.address || '（沒有有效的收件地址）'}</strong>{data.address_source && <span>（來源：{data.address_source}）</span>}</p>
@@ -63,5 +64,21 @@ export function PaymentRecipientNamePanel({ orderId }: { orderId: number }) {
       </> : <p>目前沒有可確認的姓名或有效收件地址，信件不會顯示姓名。</p>}
     </>}
     {(confirm.isError || withdraw.isError) && <p role="alert">{errorMessage(confirm.error || withdraw.error)}</p>}
+  </>
+
+  return <div className="space-y-2 border-t border-gray-200 pt-3 text-sm dark:border-gray-600" data-testid="payment-recipient-name">
+    {awaitingSelection ? (
+      <details>
+        <summary className="min-h-11 cursor-pointer rounded-sm py-3 font-medium text-gray-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-600 dark:text-white">
+          付款完成信要寫收件人姓名嗎？不選也會寄
+        </summary>
+        <div className="mt-2 space-y-2">{content}</div>
+      </details>
+    ) : (
+      <>
+        <p className="font-medium text-gray-900 dark:text-white">付款完成 Email 的收件人姓名</p>
+        {content}
+      </>
+    )}
   </div>
 }
